@@ -696,6 +696,7 @@ mod tests {
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         };
         let backend = AnthropicBackend::new(&cfg).unwrap();
         assert_eq!(backend.endpoint(), "https://api.anthropic.com/v1/messages");
@@ -746,6 +747,7 @@ mod tests {
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         };
         let backend = AnthropicBackend::new(&cfg).unwrap();
         assert_eq!(backend.provider(), "anthropic");

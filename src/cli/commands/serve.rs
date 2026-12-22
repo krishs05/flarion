@@ -407,6 +407,7 @@ mod tests {
                 yarn_orig_ctx: None,
                 speculative_ngram: None,
                 speculative_draft_max: None,
+                parallel_slots: None,
             }],
             ..FlarionConfig::default()
         }
@@ -513,6 +514,7 @@ mod tests {
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         };
         let scheduler = Scheduler::new(vec![]);
         let coord = Arc::new(Mutex::new(()));
@@ -580,6 +582,7 @@ mod tests {
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         };
         let scheduler = Scheduler::new(vec![]);
         let coord = Arc::new(Mutex::new(()));

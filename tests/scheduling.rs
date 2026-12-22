@@ -64,6 +64,7 @@ fn local_model(id: &str, path: PathBuf, lazy: bool) -> ModelConfig {
         yarn_orig_ctx: None,
         speculative_ngram: None,
         speculative_draft_max: None,
+        parallel_slots: None,
     }
 }
 
@@ -253,6 +254,7 @@ fn overbudget_pinned_config_fails_validation() {
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         }
     }
 
@@ -414,6 +416,7 @@ fn integration_gpu_id_exceeds_declared_device_count_rejected() {
         yarn_orig_ctx: None,
         speculative_ngram: None,
         speculative_draft_max: None,
+        parallel_slots: None,
     }];
     let err = cfg.validate().unwrap_err();
     assert!(

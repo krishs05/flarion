@@ -1,7 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
+use dashmap::DashMap;
 
 use crate::api::types::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse};
 use crate::engine::backend::{InferenceBackend, ModelInfo};
@@ -10,13 +13,111 @@ use crate::metrics::{
     FALLBACKS_TOTAL, FIRST_TOKEN_SECONDS, REQUESTS_TOTAL, ROUTE_EXHAUSTED_TOTAL,
     ROUTE_RULE_MATCHES_TOTAL,
 };
-use crate::routing::matchers::MatchContext;
+use crate::routing::matchers::{MatchContext, compute_prefix_hash};
 use crate::routing::rules::{CompiledRoute, CompiledRule};
 use crate::routing::trace::{REQUEST_HEADERS, update};
+
+const PREFIX_AFFINITY_CAPACITY: usize = 1024;
+const SATURATION_SLACK: usize = 2;
+
+struct PrefixAffinityTable {
+    map: HashMap<u64, String>,
+    order: VecDeque<u64>,
+    capacity: usize,
+}
+
+impl PrefixAffinityTable {
+    fn new(capacity: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(capacity.min(PREFIX_AFFINITY_CAPACITY)),
+            order: VecDeque::with_capacity(capacity.min(PREFIX_AFFINITY_CAPACITY)),
+            capacity,
+        }
+    }
+
+    fn get(&self, hash: u64) -> Option<String> {
+        self.map.get(&hash).cloned()
+    }
+
+    fn record(&mut self, hash: u64, target_id: String) {
+        if self.capacity == 0 {
+            return;
+        }
+        if let Some(existing) = self.map.get_mut(&hash) {
+            if *existing != target_id {
+                *existing = target_id;
+            }
+            return;
+        }
+        if self.map.len() >= self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(hash);
+        self.map.insert(hash, target_id);
+    }
+}
+
+struct InFlightGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl InFlightGuard {
+    fn new(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self { counter }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.0.take()
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Map attempt position `0..len` to the rule's target index when `preferred`
+/// is promoted to position 0 while preserving configured order for the rest.
+fn candidate_target_index(pos: usize, preferred: Option<usize>) -> usize {
+    match preferred {
+        None => pos,
+        Some(pref) => {
+            if pos == 0 {
+                pref
+            } else if pos <= pref {
+                pos - 1
+            } else {
+                pos
+            }
+        }
+    }
+}
 
 pub struct RoutedBackend {
     pub route: CompiledRoute,
     pub context_size: u32,
+    in_flight: DashMap<String, Arc<AtomicUsize>>,
+    prefix_affinity: Mutex<PrefixAffinityTable>,
 }
 
 impl RoutedBackend {
@@ -24,6 +125,69 @@ impl RoutedBackend {
         Self {
             route,
             context_size,
+            in_flight: DashMap::new(),
+            prefix_affinity: Mutex::new(PrefixAffinityTable::new(PREFIX_AFFINITY_CAPACITY)),
+        }
+    }
+
+    fn in_flight_counter(&self, backend_id: &str) -> Arc<AtomicUsize> {
+        if let Some(c) = self.in_flight.get(backend_id) {
+            return c.value().clone();
+        }
+        self.in_flight
+            .entry(backend_id.to_string())
+            .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
+            .clone()
+    }
+
+    fn acquire_in_flight(&self, backend_id: &str) -> InFlightGuard {
+        InFlightGuard::new(self.in_flight_counter(backend_id))
+    }
+
+    fn in_flight_count(&self, backend_id: &str) -> usize {
+        self.in_flight
+            .get(backend_id)
+            .map(|c| c.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    fn preferred_target_index(
+        &self,
+        rule: &CompiledRule,
+        prefix_hash: Option<u64>,
+    ) -> Option<usize> {
+        if rule.targets.len() < 2 {
+            return None;
+        }
+        let hash = prefix_hash?;
+        let preferred_id = self
+            .prefix_affinity
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(hash)?;
+        let pref_idx = rule.target_ids.iter().position(|id| id == &preferred_id)?;
+        if pref_idx == 0 {
+            return None;
+        }
+        let min_in_flight = rule
+            .target_ids
+            .iter()
+            .map(|id| self.in_flight_count(id))
+            .min()
+            .unwrap_or(0);
+        if self.in_flight_count(&preferred_id) < min_in_flight.saturating_add(SATURATION_SLACK) {
+            Some(pref_idx)
+        } else {
+            None
+        }
+    }
+
+    fn record_prefix_affinity(&self, prefix_hash: Option<u64>, target_id: &str) {
+        if let Some(hash) = prefix_hash {
+            self.prefix_affinity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(hash, target_id.to_string());
         }
     }
 
@@ -92,13 +256,24 @@ impl InferenceBackend for RoutedBackend {
             t.rule = Some(rule.name.clone());
         });
 
+        let prefix_hash = if rule.targets.len() >= 2 {
+            compute_prefix_hash(&request)
+        } else {
+            None
+        };
+        let preferred_idx = self.preferred_target_index(rule, prefix_hash);
+
         let mut attempts: Vec<(String, Box<EngineError>)> = Vec::new();
         let mut fallback_count: u32 = 0;
 
-        let last_idx = rule.targets.len().saturating_sub(1);
-        for (idx, backend) in rule.targets.iter().enumerate() {
+        let target_count = rule.targets.len();
+        let last_pos = target_count.saturating_sub(1);
+        for pos in 0..target_count {
+            let idx = candidate_target_index(pos, preferred_idx);
+            let backend = &rule.targets[idx];
             let backend_id = rule.target_ids[idx].clone();
-            let req = if idx == last_idx {
+            let _in_flight_guard = self.acquire_in_flight(&backend_id);
+            let req = if pos == last_pos {
                 std::mem::replace(
                     &mut request,
                     ChatCompletionRequest {
@@ -130,6 +305,7 @@ impl InferenceBackend for RoutedBackend {
 
             match outcome {
                 Ok(response) => {
+                    self.record_prefix_affinity(prefix_hash, &backend_id);
                     let elapsed = start.elapsed().as_secs_f64();
                     metrics::histogram!(
                         FIRST_TOKEN_SECONDS,
@@ -153,11 +329,12 @@ impl InferenceBackend for RoutedBackend {
                 }
                 Err(err) if is_retryable(&err) => {
                     let from_backend = backend_id.clone();
-                    let to_backend = rule
-                        .target_ids
-                        .get(idx + 1)
-                        .cloned()
-                        .unwrap_or_else(|| "none".into());
+                    let to_backend = if pos + 1 < target_count {
+                        let next_idx = candidate_target_index(pos + 1, preferred_idx);
+                        rule.target_ids[next_idx].clone()
+                    } else {
+                        "none".into()
+                    };
                     metrics::counter!(
                         FALLBACKS_TOTAL,
                         "route" => self.route.id.clone(),
@@ -216,11 +393,22 @@ impl InferenceBackend for RoutedBackend {
             t.rule = Some(rule.name.clone());
         });
 
+        let prefix_hash = if rule.targets.len() >= 2 {
+            compute_prefix_hash(&request)
+        } else {
+            None
+        };
+        let preferred_idx = self.preferred_target_index(rule, prefix_hash);
+
         let mut fallback_count: u32 = 0;
         let mut attempts: Vec<(String, Box<EngineError>)> = Vec::new();
 
-        for (idx, backend) in rule.targets.iter().enumerate() {
+        let target_count = rule.targets.len();
+        for pos in 0..target_count {
+            let idx = candidate_target_index(pos, preferred_idx);
+            let backend = &rule.targets[idx];
             let backend_id = rule.target_ids[idx].clone();
+            let _in_flight_guard = self.acquire_in_flight(&backend_id);
             let (internal_tx, mut internal_rx) =
                 tokio::sync::mpsc::channel::<ChatCompletionChunk>(256);
             let backend_clone = backend.clone();
@@ -229,18 +417,19 @@ impl InferenceBackend for RoutedBackend {
 
             let trace_slot = crate::routing::trace::current();
             let start = Instant::now();
-            let handle = tokio::spawn(async move {
+            let mut task = AbortOnDrop::new(tokio::spawn(async move {
                 let fut = backend_clone.chat_completion_stream(request_clone, internal_tx);
                 match trace_slot {
                     Some(slot) => crate::routing::trace::scope(slot, fut).await,
                     None => fut.await,
                 }
-            });
+            }));
 
             let first = tokio::time::timeout(rule.first_token_timeout, internal_rx.recv()).await;
 
             match first {
                 Ok(Some(chunk)) => {
+                    self.record_prefix_affinity(prefix_hash, &backend_id);
                     let elapsed = start.elapsed().as_secs_f64();
                     metrics::histogram!(
                         FIRST_TOKEN_SECONDS,
@@ -255,18 +444,19 @@ impl InferenceBackend for RoutedBackend {
                     });
 
                     if client_tx.send(chunk).await.is_err() {
-                        handle.abort();
                         return Ok(());
                     }
 
                     while let Some(chunk) = internal_rx.recv().await {
                         if client_tx.send(chunk).await.is_err() {
-                            handle.abort();
                             return Ok(());
                         }
                     }
 
-                    let result = handle.await.unwrap_or(Ok(()));
+                    let result = match task.take() {
+                        Some(handle) => handle.await.unwrap_or(Ok(())),
+                        None => Ok(()),
+                    };
 
                     metrics::counter!(
                         REQUESTS_TOTAL,
@@ -278,17 +468,18 @@ impl InferenceBackend for RoutedBackend {
                     return result;
                 }
                 Ok(None) | Err(_) => {
-                    handle.abort();
+                    drop(task);
                     let err = match first {
                         Err(_) => EngineError::Timeout,
                         Ok(None) => EngineError::Network("stream closed before first chunk".into()),
                         _ => unreachable!(),
                     };
-                    let to_backend = rule
-                        .target_ids
-                        .get(idx + 1)
-                        .cloned()
-                        .unwrap_or_else(|| "none".into());
+                    let to_backend = if pos + 1 < target_count {
+                        let next_idx = candidate_target_index(pos + 1, preferred_idx);
+                        rule.target_ids[next_idx].clone()
+                    } else {
+                        "none".into()
+                    };
                     let reason = if matches!(err, EngineError::Timeout) {
                         "first_token_timeout"
                     } else {
@@ -540,5 +731,145 @@ mod tests {
             texts.iter().all(|t| t != "SHOULD_NOT_APPEAR"),
             "fallback should not be invoked after first chunk"
         );
+    }
+
+    #[test]
+    fn prefix_affinity_table_evicts_oldest_at_capacity() {
+        let mut table = PrefixAffinityTable::new(2);
+        table.record(1, "a".into());
+        table.record(2, "b".into());
+        // Updating an existing entry must not evict another entry or duplicate order.
+        table.record(1, "a2".into());
+        assert_eq!(table.get(1).as_deref(), Some("a2"));
+        assert_eq!(table.get(2).as_deref(), Some("b"));
+        // Inserting a third key evicts key 1 (oldest).
+        table.record(3, "c".into());
+        assert_eq!(table.get(1), None);
+        assert_eq!(table.get(2).as_deref(), Some("b"));
+        assert_eq!(table.get(3).as_deref(), Some("c"));
+        assert_eq!(table.map.len(), 2);
+        assert_eq!(table.order.len(), 2);
+    }
+
+    #[test]
+    fn candidate_target_index_promotes_preferred_and_preserves_rest() {
+        let got: Vec<usize> = (0..4)
+            .map(|pos| candidate_target_index(pos, Some(2)))
+            .collect();
+        assert_eq!(got, vec![2, 0, 1, 3]);
+        let unshifted: Vec<usize> = (0..3)
+            .map(|pos| candidate_target_index(pos, None))
+            .collect();
+        assert_eq!(unshifted, vec![0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn sticky_target_promoted_when_not_saturated() {
+        let a = Arc::new(MockBackend::succeeding("a", "from-a")) as Arc<dyn InferenceBackend>;
+        let b = Arc::new(MockBackend::succeeding("b", "from-b")) as Arc<dyn InferenceBackend>;
+        let routed = route(vec![rule(
+            "default",
+            vec![a, b],
+            vec!["a", "b"],
+            Duration::from_secs(5),
+        )]);
+        let request = req(false);
+        let hash = compute_prefix_hash(&request);
+        routed.record_prefix_affinity(hash, "b");
+
+        let resp = routed.chat_completion(request).await.unwrap();
+        assert_eq!(resp.choices[0].message.content, "from-b");
+        assert_eq!(routed.in_flight_count("a"), 0);
+        assert_eq!(routed.in_flight_count("b"), 0);
+    }
+
+    #[tokio::test]
+    async fn sticky_target_spills_over_when_saturated() {
+        let a = Arc::new(MockBackend::succeeding("a", "from-a")) as Arc<dyn InferenceBackend>;
+        let b = Arc::new(MockBackend::succeeding("b", "from-b")) as Arc<dyn InferenceBackend>;
+        let routed = route(vec![rule(
+            "default",
+            vec![a, b],
+            vec!["a", "b"],
+            Duration::from_secs(5),
+        )]);
+        let request = req(false);
+        let hash = compute_prefix_hash(&request);
+        routed.record_prefix_affinity(hash, "b");
+
+        // Saturate "b" at min_in_flight (0) + SATURATION_SLACK (2).
+        let _g1 = routed.acquire_in_flight("b");
+        let _g2 = routed.acquire_in_flight("b");
+        assert_eq!(routed.in_flight_count("b"), 2);
+
+        let resp = routed.chat_completion(request).await.unwrap();
+        assert_eq!(resp.choices[0].message.content, "from-a");
+    }
+
+    #[tokio::test]
+    async fn streaming_records_affinity_on_first_chunk() {
+        let slow = Arc::new(MockBackend::timing_out("a", Duration::from_secs(60)))
+            as Arc<dyn InferenceBackend>;
+        let fast = Arc::new(MockBackend::streaming_chunks("b", vec!["ok".into()]))
+            as Arc<dyn InferenceBackend>;
+        let routed = route(vec![rule(
+            "default",
+            vec![slow, fast],
+            vec!["a", "b"],
+            Duration::from_millis(50),
+        )]);
+        let request = req(true);
+        let hash = compute_prefix_hash(&request).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ChatCompletionChunk>(16);
+        let handle = tokio::spawn({
+            let routed = Arc::new(routed);
+            let r_clone = routed.clone();
+            async move {
+                r_clone.chat_completion_stream(request, tx).await.unwrap();
+                routed
+            }
+        });
+        let chunk = rx.recv().await.unwrap();
+        assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("ok"));
+        let routed = handle.await.unwrap();
+        let stored = routed.prefix_affinity.lock().unwrap().get(hash);
+        assert_eq!(stored.as_deref(), Some("b"));
+        assert_eq!(routed.in_flight_count("a"), 0);
+        assert_eq!(routed.in_flight_count("b"), 0);
+    }
+
+    #[tokio::test]
+    async fn in_flight_guard_decrements_on_error_and_drop() {
+        let failing = Arc::new(MockBackend::failing(
+            "a",
+            EngineError::InferenceFailed("boom".into()),
+        )) as Arc<dyn InferenceBackend>;
+        let routed = route(vec![rule(
+            "default",
+            vec![failing],
+            vec!["a"],
+            Duration::from_secs(5),
+        )]);
+        assert!(routed.chat_completion(req(false)).await.is_err());
+        assert_eq!(routed.in_flight_count("a"), 0);
+
+        // Cancel a streaming request mid-flight via timeout and confirm RAII drop resets counter.
+        let slow = Arc::new(MockBackend::timing_out("s", Duration::from_secs(60)))
+            as Arc<dyn InferenceBackend>;
+        let routed_stream = route(vec![rule(
+            "default",
+            vec![slow],
+            vec!["s"],
+            Duration::from_secs(60),
+        )]);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<ChatCompletionChunk>(16);
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(20),
+            routed_stream.chat_completion_stream(req(true), tx),
+        )
+        .await;
+        assert!(timed_out.is_err(), "expected stream future to be dropped on timeout");
+        assert_eq!(routed_stream.in_flight_count("s"), 0);
     }
 }

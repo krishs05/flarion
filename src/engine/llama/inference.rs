@@ -1,10 +1,12 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
-use tracing::{debug, info, warn};
+use tokio::sync::mpsc::error::TrySendError;
+use tracing::{debug, error, info, warn};
 
 use llama_cpp_2::LlamaStateSeqFlags;
 use llama_cpp_2::context::LlamaContext;
@@ -17,9 +19,14 @@ use llama_cpp_2::openai::OpenAIChatTemplateParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
-use crate::api::types::{ChatCompletionRequest, ChatMessage, ResponseFormat};
+use crate::api::types::{
+    ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice, ChatCompletionRequest,
+    ChatCompletionResponse, ChatDelta, ChatMessage, ResponseFormat, Usage,
+};
 use crate::config::{FlashAttnMode, KvCacheQuant, ModelConfig, RopeScalingMode};
 use crate::error::EngineError;
+
+use super::protocol::WorkerCommand;
 
 const DEFAULT_BATCH_SIZE: usize = 2048;
 const DEFAULT_UBATCH_SIZE: u32 = 512;
@@ -40,6 +47,16 @@ const SPEC_MAX_DRAFT: usize = 6;
 const SPEC_FALLBACK_MAX_DRAFT: usize = 3;
 /// Bound backward history scan so prompt lookup stays fast on very long contexts.
 const NGRAM_SEARCH_WINDOW: usize = 8192;
+/// Maximum entries retained in the cross-request rolling `NgramPool`.
+const NGRAM_POOL_MAX_ENTRIES: usize = 4096;
+/// Maximum continuation length stored per `NgramPool` entry.
+const NGRAM_POOL_MAX_CONTINUATION: usize = 16;
+/// Trailing prompt tokens recorded into `NgramPool` alongside generated output.
+const NGRAM_POOL_PROMPT_TAIL: usize = 512;
+/// Max prefill tokens added per slot in a batch when decode slots are also active.
+const BATCH_PREFILL_CHUNK_WITH_DECODE: usize = 256;
+/// Object tag matching `worker.rs` OpenAI streaming chunks.
+const BATCH_CHUNK_OBJECT: &str = "chat.completion.chunk";
 
 pub(super) fn kv_cache_quant_to_llama(q: KvCacheQuant) -> KvCacheType {
     match q {
@@ -353,6 +370,175 @@ pub(super) fn count_accepted_draft(draft: &[LlamaToken], verified: &[LlamaToken]
         .count()
 }
 
+/// Bounded FIFO rolling cross-request n-gram pool (similar to llama.cpp `ngram-mod`).
+///
+/// Maps a 4-token key (`SPEC_NGRAM_PRIMARY`) to up to `NGRAM_POOL_MAX_CONTINUATION`
+/// following tokens captured from prior greedy completions and trailing prompt context.
+pub(super) struct NgramPool {
+    max_entries: usize,
+    order: VecDeque<[LlamaToken; SPEC_NGRAM_PRIMARY]>,
+    entries: HashMap<[LlamaToken; SPEC_NGRAM_PRIMARY], ([LlamaToken; NGRAM_POOL_MAX_CONTINUATION], u8)>,
+}
+
+impl NgramPool {
+    pub(super) fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            order: VecDeque::with_capacity(max_entries.min(1024)),
+            entries: HashMap::with_capacity(max_entries.min(1024)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Record all 4-gram -> continuation slices present in `tokens`.
+    pub(super) fn record_tokens(&mut self, tokens: &[LlamaToken]) {
+        if self.max_entries == 0 || tokens.len() <= SPEC_NGRAM_PRIMARY {
+            return;
+        }
+        let max_start = tokens.len() - SPEC_NGRAM_PRIMARY;
+        for start in 0..max_start {
+            let key: [LlamaToken; SPEC_NGRAM_PRIMARY] = [
+                tokens[start],
+                tokens[start + 1],
+                tokens[start + 2],
+                tokens[start + 3],
+            ];
+            let follow_start = start + SPEC_NGRAM_PRIMARY;
+            let follow_end = (follow_start + NGRAM_POOL_MAX_CONTINUATION).min(tokens.len());
+            let mut val = [LlamaToken(0); NGRAM_POOL_MAX_CONTINUATION];
+            let count = follow_end - follow_start;
+            val[..count].copy_from_slice(&tokens[follow_start..follow_end]);
+            let entry = (val, count as u8);
+
+            if let Some(existing) = self.entries.get_mut(&key) {
+                *existing = entry;
+            } else {
+                if self.order.len() >= self.max_entries
+                    && let Some(evicted_key) = self.order.pop_front()
+                {
+                    self.entries.remove(&evicted_key);
+                }
+                self.order.push_back(key);
+                self.entries.insert(key, entry);
+            }
+        }
+    }
+
+    /// Look up the trailing 4-gram of `[prefix..., tail]` and write up to
+    /// `max_draft` continuation tokens into `out`.
+    pub(super) fn lookup_into(
+        &self,
+        prefix: &[LlamaToken],
+        tail: LlamaToken,
+        max_draft: usize,
+        out: &mut Vec<LlamaToken>,
+    ) {
+        out.clear();
+        if self.max_entries == 0 || max_draft == 0 || prefix.len() < SPEC_NGRAM_PRIMARY - 1 {
+            return;
+        }
+        let p = prefix.len();
+        let key: [LlamaToken; SPEC_NGRAM_PRIMARY] =
+            [prefix[p - 3], prefix[p - 2], prefix[p - 1], tail];
+        if let Some((vals, count)) = self.entries.get(&key) {
+            let take = (*count as usize).min(max_draft);
+            out.extend_from_slice(&vals[..take]);
+        }
+    }
+}
+
+/// Pure admission decision mapping an incoming prompt onto an idle KV slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SlotAdmissionPlan {
+    /// Destination slot index (guaranteed idle).
+    pub(super) dst_slot: usize,
+    /// Optional donor slot index carrying the longest reusable prefix.
+    /// Equal to `dst_slot` for in-place reuse.
+    pub(super) donor_slot: Option<usize>,
+    /// Reusable leading prefix length (always leaves >= 1 token to prefill).
+    pub(super) prefix_len: usize,
+}
+
+/// Select an idle destination slot and optional zero-copy prefix donor across
+/// all slots. Prefers an idle slot with the longest prefix match (in-place
+/// reuse); otherwise forks from the best active donor onto the LRU idle slot.
+pub(super) fn pick_batch_slot_and_donor(
+    slot_tokens: &[&[LlamaToken]],
+    slot_idle: &[bool],
+    slot_last_used: &[u64],
+    prompt: &[LlamaToken],
+) -> Option<SlotAdmissionPlan> {
+    let mut best_idle_lru: Option<(usize, u64)> = None;
+    let mut best_idle_match: Option<(usize, usize, u64)> = None;
+    let mut best_any_match: Option<(usize, usize)> = None;
+
+    for idx in 0..slot_tokens.len() {
+        let prefix = if slot_tokens[idx].is_empty() {
+            0
+        } else {
+            reusable_prefix_len(slot_tokens[idx], prompt)
+        };
+        if prefix > 0 && best_any_match.is_none_or(|(_, b)| prefix > b) {
+            best_any_match = Some((idx, prefix));
+        }
+        if slot_idle[idx] {
+            let lru = slot_last_used[idx];
+            if best_idle_lru.is_none_or(|(_, best_t)| lru < best_t) {
+                best_idle_lru = Some((idx, lru));
+            }
+            if prefix > 0
+                && best_idle_match
+                    .is_none_or(|(_, bp, bt)| prefix > bp || (prefix == bp && lru < bt))
+            {
+                best_idle_match = Some((idx, prefix, lru));
+            }
+        }
+    }
+
+    let (lru_idle_slot, _) = best_idle_lru?;
+
+    match (best_idle_match, best_any_match) {
+        (Some((idle_slot, idle_prefix, _)), Some((_, any_prefix)))
+            if idle_prefix >= any_prefix =>
+        {
+            Some(SlotAdmissionPlan {
+                dst_slot: idle_slot,
+                donor_slot: Some(idle_slot),
+                prefix_len: idle_prefix,
+            })
+        }
+        (Some((idle_slot, idle_prefix, _)), None) => Some(SlotAdmissionPlan {
+            dst_slot: idle_slot,
+            donor_slot: Some(idle_slot),
+            prefix_len: idle_prefix,
+        }),
+        (_, Some((donor_slot, prefix))) => Some(SlotAdmissionPlan {
+            dst_slot: lru_idle_slot,
+            donor_slot: Some(donor_slot),
+            prefix_len: prefix,
+        }),
+        (None, None) => Some(SlotAdmissionPlan {
+            dst_slot: lru_idle_slot,
+            donor_slot: None,
+            prefix_len: 0,
+        }),
+    }
+}
+
+/// Cap per-slot prefill chunk size when decode slots are also active so long
+/// prompt prefills do not stall inter-token latency for concurrent streams.
+pub(super) fn prefill_chunk_cap(remaining_budget: usize, has_active_decode: bool) -> usize {
+    if has_active_decode {
+        remaining_budget.min(BATCH_PREFILL_CHUNK_WITH_DECODE)
+    } else {
+        remaining_budget
+    }
+}
+
 /// Format chat messages into a prompt using the cached `TemplateMode`.
 /// On the first request (`Unknown`), probes legacy → OAI-compat Jinja → Gemma
 /// turn fallback and updates `mode` so future calls go straight to the winner.
@@ -628,6 +814,17 @@ pub(super) trait ModelAdapter: 'static {
         config: &ModelConfig,
         on_event: &mut dyn FnMut(GenerationEvent<'_>) -> ControlFlow<()>,
     ) -> Result<GenerationResult, EngineError>;
+
+    /// Opt-in multi-slot continuous batching loop. Returns `Ok(true)` if the
+    /// adapter ran the batched scheduler until shutdown/disconnect, or
+    /// `Ok(false)` to fall back to the single-slot FIFO loop.
+    fn run_batched_loop(
+        &mut self,
+        _config: &ModelConfig,
+        _cmd_rx: &mut tokio::sync::mpsc::Receiver<super::protocol::WorkerCommand>,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
 }
 
 /// llama.cpp allows only one `llama_backend_init` per process; each worker
@@ -656,8 +853,10 @@ struct LlamaState {
     /// Exact token sequence currently stored in sequence 0 of `ctx`'s KV cache.
     cached_tokens: Vec<LlamaToken>,
     /// In-RAM LRU of evicted sequence snapshots to preserve shared prefixes
-    /// across interleaved requests.
+    /// across interleaved requests (disabled in multi-slot mode).
     prefix_cache: PrefixCache,
+    /// Cross-request rolling 4-gram pool for single-slot greedy spec decode.
+    ngram_pool: NgramPool,
     /// Cached chat-template rendering mode (avoids re-probing/warning per request).
     template_mode: TemplateMode,
     /// Reusable batch buffer bounded to `batch_capacity`.
@@ -785,9 +984,14 @@ impl ModelAdapter for LlamaAdapter {
             .map_or(DEFAULT_UBATCH_SIZE, |u| u.max(1))
             .min(n_batch);
         let (n_threads, n_threads_batch) = default_thread_counts(config.threads);
-        let prefix_cache_slots = config
-            .prefix_cache_slots
-            .unwrap_or(DEFAULT_PREFIX_CACHE_SLOTS);
+        let n_slots = config.parallel_slots.unwrap_or(1).max(1);
+        let prefix_cache_slots = if n_slots > 1 {
+            0
+        } else {
+            config
+                .prefix_cache_slots
+                .unwrap_or(DEFAULT_PREFIX_CACHE_SLOTS)
+        };
 
         // Note: intentionally leave `defrag_thold` unset (marked `[DEPRECATED]` in
         // llama.h and unread in llama-context.cpp / llama-kv-cache.cpp in 0.1.143)
@@ -802,6 +1006,11 @@ impl ModelAdapter for LlamaAdapter {
             .with_n_threads(n_threads)
             .with_n_threads_batch(n_threads_batch)
             .with_no_perf(true);
+        if n_slots > 1 {
+            // Unified KV pool lets concurrent slots share `context_size` dynamically
+            // and enables zero-copy prefix forks via `copy_kv_cache_seq`.
+            ctx_params = ctx_params.with_n_seq_max(n_slots).with_kv_unified(true);
+        }
         if let Some(qk) = config.kv_cache_type_k {
             ctx_params = ctx_params.with_type_k(kv_cache_quant_to_llama(qk));
         }
@@ -871,6 +1080,11 @@ impl ModelAdapter for LlamaAdapter {
         };
         let has_chat_template = !matches!(template_mode, TemplateMode::ChatMl);
         let batch = LlamaBatch::new(batch_capacity, 1);
+        let ngram_pool_cap = if n_slots == 1 && config.speculative_ngram.unwrap_or(true) {
+            NGRAM_POOL_MAX_ENTRIES
+        } else {
+            0
+        };
 
         info!(
             model_id = %config.id,
@@ -880,6 +1094,8 @@ impl ModelAdapter for LlamaAdapter {
             n_ubatch,
             n_threads,
             n_threads_batch,
+            parallel_slots = n_slots,
+            kv_unified = n_slots > 1,
             kv_cache_type_k = ?config.kv_cache_type_k,
             kv_cache_type_v = ?config.kv_cache_type_v,
             prefix_cache_slots,
@@ -891,6 +1107,7 @@ impl ModelAdapter for LlamaAdapter {
             ctx,
             cached_tokens: Vec::new(),
             prefix_cache: PrefixCache::new(prefix_cache_slots),
+            ngram_pool: NgramPool::new(ngram_pool_cap),
             template_mode,
             batch,
             batch_capacity,
@@ -1064,6 +1281,7 @@ impl ModelAdapter for LlamaAdapter {
         let LlamaState {
             ctx,
             cached_tokens,
+            ngram_pool,
             batch,
             batch_capacity,
             piece_buf,
@@ -1138,6 +1356,14 @@ impl ModelAdapter for LlamaAdapter {
                         max_draft_now,
                         &mut draft,
                     );
+                    if draft.is_empty() {
+                        ngram_pool.lookup_into(
+                            cached_tokens,
+                            pending_token,
+                            max_draft_now,
+                            &mut draft,
+                        );
+                    }
                     if draft.is_empty() && spec_backoff.allow_fallback_ngram() {
                         find_ngram_draft_into(
                             cached_tokens,
@@ -1283,6 +1509,13 @@ impl ModelAdapter for LlamaAdapter {
             }
         }
 
+        if use_speculative {
+            let record_start = prompt_len.saturating_sub(NGRAM_POOL_PROMPT_TAIL);
+            if record_start < cached_tokens.len() {
+                ngram_pool.record_tokens(&cached_tokens[record_start..]);
+            }
+        }
+
         if spec_steps > 0 {
             debug!(
                 model_id = %config.id,
@@ -1301,6 +1534,867 @@ impl ModelAdapter for LlamaAdapter {
             finish_reason,
             canceled,
         })
+    }
+
+    fn run_batched_loop(
+        &mut self,
+        config: &ModelConfig,
+        cmd_rx: &mut tokio::sync::mpsc::Receiver<WorkerCommand>,
+    ) -> Result<bool, EngineError> {
+        let n_slots = config.parallel_slots.unwrap_or(1) as usize;
+        if n_slots <= 1 {
+            return Ok(false);
+        }
+        let state = self
+            .state
+            .as_mut()
+            .ok_or_else(|| EngineError::InferenceFailed("model not loaded".into()))?;
+
+        let context_size = config.context_size.max(1) as usize;
+        let LlamaState {
+            ctx,
+            batch,
+            batch_capacity,
+            piece_buf,
+            model,
+            template_mode,
+            ..
+        } = state;
+        let batch_cap = *batch_capacity;
+
+        let mut slots: Vec<BatchSlot> = (0..n_slots).map(|i| BatchSlot::new(i as i32)).collect();
+        let mut pending: VecDeque<WorkerCommand> = VecDeque::new();
+        let mut shutdown_ack: Option<tokio::sync::oneshot::Sender<()>> = None;
+        let mut cmd_closed = false;
+        let mut tick: u64 = 0;
+
+        let mut slot_idle_flags: Vec<bool> = Vec::with_capacity(n_slots);
+        let mut slot_lru_ticks: Vec<u64> = Vec::with_capacity(n_slots);
+        let mut decode_commits: Vec<(usize, LlamaToken, i32)> = Vec::with_capacity(n_slots);
+        let mut prefill_commits: Vec<(usize, usize, Option<i32>)> = Vec::with_capacity(n_slots);
+        let mut sample_targets: Vec<(usize, i32)> = Vec::with_capacity(n_slots);
+
+        info!(
+            model_id = %config.id,
+            parallel_slots = n_slots,
+            batch_capacity = batch_cap,
+            context_size,
+            "starting multi-slot continuous batching loop"
+        );
+
+        loop {
+            tick = tick.wrapping_add(1);
+            let shutting_down = shutdown_ack.is_some() || cmd_closed;
+
+            let all_idle = slots.iter().all(|s| matches!(s.phase, SlotPhase::Idle));
+            if all_idle && pending.is_empty() {
+                if shutting_down {
+                    if let Some(ack) = shutdown_ack.take() {
+                        let _ = ack.send(());
+                    }
+                    return Ok(true);
+                }
+                match cmd_rx.blocking_recv() {
+                    Some(cmd) => pending.push_back(cmd),
+                    None => {
+                        cmd_closed = true;
+                        continue;
+                    }
+                }
+            }
+
+            // Drain any additional queued commands without blocking.
+            while !cmd_closed {
+                match cmd_rx.try_recv() {
+                    Ok(cmd) => match cmd {
+                        WorkerCommand::Load { .. } => {
+                            error!("worker: received duplicate Load command");
+                        }
+                        WorkerCommand::Shutdown { ack } => {
+                            if shutdown_ack.is_none() {
+                                shutdown_ack = Some(ack);
+                            } else {
+                                let _ = ack.send(());
+                            }
+                        }
+                        other => pending.push_back(other),
+                    },
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        cmd_closed = true;
+                        break;
+                    }
+                }
+            }
+
+            // Handle any Shutdown/Load that arrived via blocking_recv above.
+            let mut deferred = 0usize;
+            while deferred < pending.len() {
+                match pending.front() {
+                    Some(WorkerCommand::Shutdown { .. }) => {
+                        if let Some(WorkerCommand::Shutdown { ack }) = pending.pop_front() {
+                            if shutdown_ack.is_none() {
+                                shutdown_ack = Some(ack);
+                            } else {
+                                let _ = ack.send(());
+                            }
+                        }
+                    }
+                    Some(WorkerCommand::Load { .. }) => {
+                        let _ = pending.pop_front();
+                        error!("worker: received duplicate Load command");
+                    }
+                    _ => {
+                        if let Some(cmd) = pending.pop_front() {
+                            pending.push_back(cmd);
+                        }
+                        deferred += 1;
+                    }
+                }
+            }
+
+            // 1. Drain streaming outboxes and cancel disconnected clients.
+            for slot in &mut slots {
+                slot.drain_outbox();
+                if slot.is_closed() {
+                    slot.cancel();
+                }
+            }
+
+            // 2. Admit pending requests into idle slots with zero-copy prefix forks.
+            while !pending.is_empty() && slots.iter().any(|s| matches!(s.phase, SlotPhase::Idle)) {
+                let cmd = pending.pop_front().expect("checked non-empty");
+                admit_batch_command(
+                    cmd,
+                    model,
+                    template_mode,
+                    ctx,
+                    config,
+                    context_size,
+                    tick,
+                    &mut slots,
+                    &mut slot_idle_flags,
+                    &mut slot_lru_ticks,
+                );
+            }
+
+            // 3. Build one shared batch: runnable Decode slots first, then chunked Prefill.
+            let mut has_active_decode = false;
+            for slot in &slots {
+                if matches!(slot.phase, SlotPhase::Decode { .. }) && slot.outbox.is_empty() {
+                    has_active_decode = true;
+                    break;
+                }
+            }
+
+            batch.clear();
+            decode_commits.clear();
+            prefill_commits.clear();
+            let mut remaining_budget = batch_cap;
+
+            for (idx, slot) in slots.iter().enumerate() {
+                if remaining_budget == 0 {
+                    break;
+                }
+                if let SlotPhase::Decode { pending_token, .. } = &slot.phase
+                    && slot.outbox.is_empty()
+                {
+                    let pos = slot.tokens.len() as i32;
+                    let batch_idx = batch.n_tokens();
+                    if let Err(e) = batch.add(*pending_token, pos, &[slot.seq_id], true) {
+                        warn!(error = %e, slot = idx, "failed to add decode token to batch");
+                        continue;
+                    }
+                    decode_commits.push((idx, *pending_token, batch_idx));
+                    remaining_budget -= 1;
+                }
+            }
+
+            for (idx, slot) in slots.iter().enumerate() {
+                let chunk_cap = prefill_chunk_cap(remaining_budget, has_active_decode);
+                if chunk_cap == 0 {
+                    break;
+                }
+                if let SlotPhase::Prefill { prompt, cursor, .. } = &slot.phase
+                    && slot.outbox.is_empty()
+                {
+                    let end = (*cursor + chunk_cap).min(prompt.len());
+                    let is_final = end == prompt.len();
+                    let last_offset = end - *cursor - 1;
+                    let mut last_batch_idx: Option<i32> = None;
+                    let mut add_ok = true;
+                    for (offset, &tok) in prompt[*cursor..end].iter().enumerate() {
+                        let want_logits = is_final && offset == last_offset;
+                        let batch_idx = batch.n_tokens();
+                        let pos = (*cursor + offset) as i32;
+                        if let Err(e) = batch.add(tok, pos, &[slot.seq_id], want_logits) {
+                            warn!(error = %e, slot = idx, "failed to add prefill token to batch");
+                            add_ok = false;
+                            break;
+                        }
+                        if want_logits {
+                            last_batch_idx = Some(batch_idx);
+                        }
+                    }
+                    if add_ok {
+                        prefill_commits.push((idx, end, last_batch_idx));
+                        remaining_budget -= end - *cursor;
+                    }
+                }
+            }
+
+            if batch.n_tokens() == 0 {
+                // Only `Finishing` slots waiting on backpressured SSE readers remain.
+                if slots.iter().any(|s| !s.outbox.is_empty()) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                continue;
+            }
+
+            // 4. Execute one batched decode pass. On OOM/KV-full, evict the LRU idle
+            //    slot once and retry; if still failing, fail only the newest active slot.
+            if let Err(first_err) = ctx.decode(batch) {
+                warn!(error = %first_err, "batched decode failed; attempting idle slot KV eviction");
+                let idle_victim = slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| matches!(s.phase, SlotPhase::Idle) && !s.tokens.is_empty())
+                    .min_by_key(|(_, s)| s.last_used_tick)
+                    .map(|(idx, _)| idx);
+                let retry_res = if let Some(victim) = idle_victim {
+                    let _ = ctx.clear_kv_cache_seq(Some(slots[victim].seq_id as u32), None, None);
+                    slots[victim].tokens.clear();
+                    ctx.decode(batch)
+                } else {
+                    Err(first_err)
+                };
+                if let Err(retry_err) = retry_res {
+                    let active_victim = slots
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, s)| match &s.phase {
+                            SlotPhase::Prefill { req, .. } | SlotPhase::Decode { req, .. } => {
+                                Some((idx, req.admitted_tick))
+                            }
+                            _ => None,
+                        })
+                        .max_by_key(|(_, t)| *t)
+                        .map(|(idx, _)| idx);
+                    if let Some(v) = active_victim {
+                        let seq = slots[v].seq_id as u32;
+                        let _ = ctx.clear_kv_cache_seq(Some(seq), None, None);
+                        slots[v].tokens.clear();
+                        slots[v].fail(EngineError::InferenceFailed(format!(
+                            "batched decode failed: {retry_err}"
+                        )));
+                    } else {
+                        ctx.clear_kv_cache();
+                        for s in &mut slots {
+                            s.tokens.clear();
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // 5. Commit decoded tokens to slot histories only after `ctx.decode` succeeds.
+            sample_targets.clear();
+            for &(slot_idx, tok, batch_idx) in &decode_commits {
+                slots[slot_idx].tokens.push(tok);
+                sample_targets.push((slot_idx, batch_idx));
+            }
+            for &(slot_idx, new_cursor, maybe_last_batch_idx) in &prefill_commits {
+                let slot = &mut slots[slot_idx];
+                if let SlotPhase::Prefill { prompt, cursor, .. } = &mut slot.phase {
+                    slot.tokens.extend_from_slice(&prompt[*cursor..new_cursor]);
+                    *cursor = new_cursor;
+                }
+                if let Some(last_batch_idx) = maybe_last_batch_idx {
+                    let old_phase = std::mem::replace(&mut slot.phase, SlotPhase::Idle);
+                    if let SlotPhase::Prefill { req, .. } = old_phase {
+                        slot.phase = SlotPhase::Decode {
+                            pending_token: LlamaToken(0),
+                            req,
+                        };
+                        sample_targets.push((slot_idx, last_batch_idx));
+                    }
+                }
+            }
+
+            // 6. Sample and emit one token per completed output row.
+            for &(slot_idx, batch_idx) in &sample_targets {
+                let slot = &mut slots[slot_idx];
+                let SlotPhase::Decode { pending_token, req } = &mut slot.phase else {
+                    continue;
+                };
+
+                // Note: `LlamaSampler::sample` already calls `llama_sampler_accept` internally;
+                // do NOT double-call `sampler.accept(token)`.
+                let token = req.sampler.sample(ctx, batch_idx);
+
+                if model.is_eog_token(token) {
+                    slot.finish(FinishReason::Stop, false, tick);
+                    continue;
+                }
+
+                let mut hit_stop = false;
+                let mut client_canceled = false;
+                match model.token_to_piece_bytes(token, PIECE_BYTES_INIT, false, None) {
+                    Ok(bytes) => {
+                        piece_buf.clear();
+                        piece_buf.reserve(bytes.len());
+                        let (_res, _read, _had_errors) =
+                            req.decoder.decode_to_string(&bytes, piece_buf, false);
+                        let piece = piece_buf.as_str();
+                        req.generated_text.push_str(piece);
+
+                        if !req.stop.is_empty()
+                            && let Some(stop_seq) =
+                                check_stop_sequences(&req.generated_text, &req.stop)
+                        {
+                            req.generated_text
+                                .truncate(req.generated_text.len() - stop_seq.len());
+                            req.completion_tokens += 1;
+                            hit_stop = true;
+                        } else {
+                            req.completion_tokens += 1;
+                            if let SlotResponder::Stream {
+                                id,
+                                created,
+                                model: model_id,
+                                chunks,
+                                ..
+                            } = &req.responder
+                            {
+                                if chunks.is_closed() {
+                                    client_canceled = true;
+                                } else {
+                                    slot.outbox.push_back(batch_token_chunk(
+                                        id, *created, model_id, piece,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(error = %e, slot = slot_idx, "failed to decode token, skipping");
+                        req.completion_tokens += 1;
+                    }
+                }
+
+                if client_canceled {
+                    slot.cancel();
+                } else if hit_stop {
+                    slot.finish(FinishReason::Stop, false, tick);
+                } else if (req.completion_tokens as usize) >= req.max_tokens
+                    || slot.tokens.len() >= context_size
+                {
+                    slot.finish(FinishReason::Length, false, tick);
+                } else {
+                    *pending_token = token;
+                }
+            }
+        }
+    }
+}
+
+fn batch_token_chunk(id: &str, created: i64, model: &str, text: &str) -> ChatCompletionChunk {
+    ChatCompletionChunk {
+        id: id.to_owned(),
+        object: BATCH_CHUNK_OBJECT.to_owned(),
+        created,
+        model: model.to_owned(),
+        choices: vec![ChatCompletionChunkChoice {
+            index: 0,
+            delta: ChatDelta {
+                role: None,
+                content: Some(text.to_owned()),
+            },
+            finish_reason: None,
+        }],
+    }
+}
+
+enum SlotResponder {
+    Unary {
+        id: String,
+        created: i64,
+        model: String,
+        ack: tokio::sync::oneshot::Sender<Result<ChatCompletionResponse, EngineError>>,
+    },
+    Stream {
+        id: String,
+        created: i64,
+        model: String,
+        chunks: tokio::sync::mpsc::Sender<ChatCompletionChunk>,
+        done: tokio::sync::oneshot::Sender<Result<(), EngineError>>,
+    },
+}
+
+impl SlotResponder {
+    fn is_closed(&self) -> bool {
+        match self {
+            SlotResponder::Unary { ack, .. } => ack.is_closed(),
+            SlotResponder::Stream { chunks, .. } => chunks.is_closed(),
+        }
+    }
+}
+
+struct SlotRequestState {
+    prompt_tokens: u32,
+    max_tokens: usize,
+    stop: Vec<String>,
+    sampler: LlamaSampler,
+    decoder: encoding_rs::Decoder,
+    generated_text: String,
+    completion_tokens: u32,
+    admitted_tick: u64,
+    responder: SlotResponder,
+}
+
+enum SlotPhase {
+    Idle,
+    Prefill {
+        prompt: Vec<LlamaToken>,
+        cursor: usize,
+        req: Box<SlotRequestState>,
+    },
+    Decode {
+        pending_token: LlamaToken,
+        req: Box<SlotRequestState>,
+    },
+    Finishing {
+        chunks: tokio::sync::mpsc::Sender<ChatCompletionChunk>,
+        done: tokio::sync::oneshot::Sender<Result<(), EngineError>>,
+    },
+}
+
+struct BatchSlot {
+    seq_id: i32,
+    tokens: Vec<LlamaToken>,
+    last_used_tick: u64,
+    outbox: VecDeque<ChatCompletionChunk>,
+    phase: SlotPhase,
+}
+
+impl BatchSlot {
+    fn new(seq_id: i32) -> Self {
+        Self {
+            seq_id,
+            tokens: Vec::new(),
+            last_used_tick: 0,
+            outbox: VecDeque::new(),
+            phase: SlotPhase::Idle,
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match &self.phase {
+            SlotPhase::Idle => false,
+            SlotPhase::Prefill { req, .. } | SlotPhase::Decode { req, .. } => {
+                req.responder.is_closed()
+            }
+            SlotPhase::Finishing { chunks, .. } => chunks.is_closed(),
+        }
+    }
+
+    fn drain_outbox(&mut self) {
+        let chunks = match &self.phase {
+            SlotPhase::Prefill { req, .. } | SlotPhase::Decode { req, .. } => match &req.responder {
+                SlotResponder::Stream { chunks, .. } => chunks,
+                SlotResponder::Unary { .. } => return,
+            },
+            SlotPhase::Finishing { chunks, .. } => chunks,
+            SlotPhase::Idle => return,
+        };
+
+        while let Some(chunk) = self.outbox.pop_front() {
+            match chunks.try_send(chunk) {
+                Ok(()) => {}
+                Err(TrySendError::Full(c)) => {
+                    self.outbox.push_front(c);
+                    return;
+                }
+                Err(TrySendError::Closed(_)) => {
+                    self.outbox.clear();
+                    self.cancel();
+                    return;
+                }
+            }
+        }
+
+        if self.outbox.is_empty() && matches!(self.phase, SlotPhase::Finishing { .. }) {
+            let old = std::mem::replace(&mut self.phase, SlotPhase::Idle);
+            if let SlotPhase::Finishing { done, .. } = old {
+                let _ = done.send(Ok(()));
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.outbox.clear();
+        let old = std::mem::replace(&mut self.phase, SlotPhase::Idle);
+        match old {
+            SlotPhase::Prefill { req, .. } | SlotPhase::Decode { req, .. } => {
+                if let SlotResponder::Stream { done, .. } = req.responder {
+                    let _ = done.send(Ok(()));
+                }
+            }
+            SlotPhase::Finishing { done, .. } => {
+                let _ = done.send(Ok(()));
+            }
+            SlotPhase::Idle => {}
+        }
+    }
+
+    fn fail(&mut self, err: EngineError) {
+        self.outbox.clear();
+        let old = std::mem::replace(&mut self.phase, SlotPhase::Idle);
+        match old {
+            SlotPhase::Prefill { req, .. } | SlotPhase::Decode { req, .. } => match req.responder {
+                SlotResponder::Unary { ack, .. } => {
+                    let _ = ack.send(Err(err));
+                }
+                SlotResponder::Stream { done, .. } => {
+                    let _ = done.send(Err(err));
+                }
+            },
+            SlotPhase::Finishing { done, .. } => {
+                let _ = done.send(Err(err));
+            }
+            SlotPhase::Idle => {}
+        }
+    }
+
+    fn finish(&mut self, reason: FinishReason, canceled: bool, tick: u64) {
+        self.last_used_tick = tick;
+        let old = std::mem::replace(&mut self.phase, SlotPhase::Idle);
+        let (SlotPhase::Prefill { req, .. } | SlotPhase::Decode { req, .. }) = old else {
+            return;
+        };
+        let req = *req;
+        match req.responder {
+            SlotResponder::Unary {
+                id,
+                created,
+                model,
+                ack,
+            } => {
+                let _ = ack.send(Ok(ChatCompletionResponse {
+                    id,
+                    object: "chat.completion".into(),
+                    created,
+                    model,
+                    choices: vec![ChatCompletionChoice {
+                        index: 0,
+                        message: ChatMessage {
+                            role: "assistant".into(),
+                            content: req.generated_text,
+                        },
+                        finish_reason: reason.as_str().to_owned(),
+                    }],
+                    usage: Usage {
+                        prompt_tokens: req.prompt_tokens,
+                        completion_tokens: req.completion_tokens,
+                        total_tokens: req.prompt_tokens + req.completion_tokens,
+                    },
+                }));
+            }
+            SlotResponder::Stream {
+                id,
+                created,
+                model,
+                chunks,
+                done,
+            } => {
+                if !canceled && !chunks.is_closed() {
+                    self.outbox.push_back(ChatCompletionChunk {
+                        id,
+                        object: BATCH_CHUNK_OBJECT.to_owned(),
+                        created,
+                        model,
+                        choices: vec![ChatCompletionChunkChoice {
+                            index: 0,
+                            delta: ChatDelta {
+                                role: None,
+                                content: None,
+                            },
+                            finish_reason: Some(reason.as_str().to_owned()),
+                        }],
+                    });
+                    self.phase = SlotPhase::Finishing { chunks, done };
+                    self.drain_outbox();
+                } else {
+                    self.outbox.clear();
+                    let _ = done.send(Ok(()));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn admit_batch_command(
+    cmd: WorkerCommand,
+    model: &LlamaModel,
+    template_mode: &mut TemplateMode,
+    ctx: &mut LlamaContext<'static>,
+    config: &ModelConfig,
+    context_size: usize,
+    tick: u64,
+    slots: &mut [BatchSlot],
+    slot_idle_flags: &mut Vec<bool>,
+    slot_lru_ticks: &mut Vec<u64>,
+) {
+    let (mut request, is_stream, unary_ack, stream_pair) = match cmd {
+        WorkerCommand::Chat { request, ack } => {
+            if ack.is_closed() {
+                return;
+            }
+            (request, false, Some(ack), None)
+        }
+        WorkerCommand::ChatStream {
+            request,
+            chunks,
+            done,
+        } => {
+            if chunks.is_closed() {
+                let _ = done.send(Ok(()));
+                return;
+            }
+            (request, true, None, Some((chunks, done)))
+        }
+        WorkerCommand::Load { .. } | WorkerCommand::Shutdown { .. } => return,
+    };
+
+    type UnaryAck = tokio::sync::oneshot::Sender<Result<ChatCompletionResponse, EngineError>>;
+    type StreamReplyPair = (
+        tokio::sync::mpsc::Sender<ChatCompletionChunk>,
+        tokio::sync::oneshot::Sender<Result<(), EngineError>>,
+    );
+
+    let fail_early = |err: EngineError,
+                      unary_ack: Option<UnaryAck>,
+                      stream_pair: Option<StreamReplyPair>| {
+        if let Some(ack) = unary_ack {
+            let _ = ack.send(Err(err));
+        } else if let Some((_, done)) = stream_pair {
+            let _ = done.send(Err(err));
+        }
+    };
+
+    let prompt_str = match format_prompt(model, template_mode, &request.messages) {
+        Ok(s) => s,
+        Err(e) => {
+            fail_early(e, unary_ack, stream_pair);
+            return;
+        }
+    };
+    let tokens = match model.str_to_token(&prompt_str, AddBos::Never) {
+        Ok(t) => t,
+        Err(e) => {
+            fail_early(
+                EngineError::InferenceFailed(format!("tokenization failed: {e}")),
+                unary_ack,
+                stream_pair,
+            );
+            return;
+        }
+    };
+    if tokens.is_empty() {
+        fail_early(
+            EngineError::InferenceFailed("prompt tokenized to empty sequence".into()),
+            unary_ack,
+            stream_pair,
+        );
+        return;
+    }
+    if tokens.len() > context_size {
+        fail_early(
+            EngineError::ContextLengthExceeded {
+                requested: tokens.len(),
+                max: context_size,
+            },
+            unary_ack,
+            stream_pair,
+        );
+        return;
+    }
+
+    let id = completion_id();
+    let created = unix_timestamp();
+    let model_id = std::mem::take(&mut request.model);
+    let max_tokens = request.max_tokens as usize;
+    let prompt_len = tokens.len();
+
+    if max_tokens == 0 {
+        if let Some(ack) = unary_ack {
+            let _ = ack.send(Ok(ChatCompletionResponse {
+                id,
+                object: "chat.completion".into(),
+                created,
+                model: model_id,
+                choices: vec![ChatCompletionChoice {
+                    index: 0,
+                    message: ChatMessage {
+                        role: "assistant".into(),
+                        content: String::new(),
+                    },
+                    finish_reason: FinishReason::Length.as_str().to_owned(),
+                }],
+                usage: Usage {
+                    prompt_tokens: prompt_len as u32,
+                    completion_tokens: 0,
+                    total_tokens: prompt_len as u32,
+                },
+            }));
+        } else if let Some((chunks, done)) = stream_pair {
+            let _ = chunks.try_send(ChatCompletionChunk {
+                id,
+                object: BATCH_CHUNK_OBJECT.to_owned(),
+                created,
+                model: model_id,
+                choices: vec![ChatCompletionChunkChoice {
+                    index: 0,
+                    delta: ChatDelta {
+                        role: None,
+                        content: None,
+                    },
+                    finish_reason: Some(FinishReason::Length.as_str().to_owned()),
+                }],
+            });
+            let _ = done.send(Ok(()));
+        }
+        return;
+    }
+
+    let sampler = match build_sampler(model, &request, config.seed) {
+        Ok(s) => s,
+        Err(e) => {
+            fail_early(e, unary_ack, stream_pair);
+            return;
+        }
+    };
+
+    // Compute prefix match against all slots (idle + active donors).
+    slot_idle_flags.clear();
+    slot_lru_ticks.clear();
+    let plan = {
+        let mut refs: Vec<&[LlamaToken]> = Vec::with_capacity(slots.len());
+        for s in slots.iter() {
+            refs.push(s.tokens.as_slice());
+            slot_idle_flags.push(matches!(s.phase, SlotPhase::Idle));
+            slot_lru_ticks.push(s.last_used_tick);
+        }
+        pick_batch_slot_and_donor(&refs, slot_idle_flags, slot_lru_ticks, &tokens)
+            .expect("caller verified at least one idle slot")
+    };
+
+    let dst_seq = slots[plan.dst_slot].seq_id;
+    let mut prefix_len = plan.prefix_len;
+
+    match plan.donor_slot {
+        Some(donor) if donor == plan.dst_slot && prefix_len > 0 => {
+            if prefix_len < slots[plan.dst_slot].tokens.len() {
+                match ctx.clear_kv_cache_seq(Some(dst_seq as u32), Some(prefix_len as u32), None) {
+                    Ok(true) => slots[plan.dst_slot].tokens.truncate(prefix_len),
+                    Ok(false) | Err(_) => {
+                        let _ = ctx.clear_kv_cache_seq(Some(dst_seq as u32), None, None);
+                        slots[plan.dst_slot].tokens.clear();
+                        prefix_len = 0;
+                    }
+                }
+            }
+        }
+        Some(donor) if prefix_len > 0 => {
+            let src_seq = slots[donor].seq_id;
+            let _ = ctx.clear_kv_cache_seq(Some(dst_seq as u32), None, None);
+            if ctx
+                .copy_kv_cache_seq(src_seq, dst_seq, Some(0), Some(prefix_len as u32))
+                .is_ok()
+            {
+                let copied = slots[donor].tokens[..prefix_len].to_vec();
+                slots[plan.dst_slot].tokens = copied;
+            } else {
+                slots[plan.dst_slot].tokens.clear();
+                prefix_len = 0;
+            }
+        }
+        _ => {
+            if !slots[plan.dst_slot].tokens.is_empty() {
+                let _ = ctx.clear_kv_cache_seq(Some(dst_seq as u32), None, None);
+                slots[plan.dst_slot].tokens.clear();
+            }
+            prefix_len = 0;
+        }
+    }
+
+    let prefill_tokens = prompt_len - prefix_len;
+    crate::metrics::record_kv_cache_lookup(&config.id, prefix_len, prefill_tokens, false);
+    debug!(
+        model_id = %config.id,
+        dst_slot = plan.dst_slot,
+        donor_slot = ?plan.donor_slot,
+        prompt_tokens = prompt_len,
+        cache_hit_tokens = prefix_len,
+        prefill_tokens,
+        is_stream,
+        "multi-slot KV prefix lookup"
+    );
+
+    let dst = &mut slots[plan.dst_slot];
+    dst.last_used_tick = tick;
+    dst.outbox.clear();
+
+    let responder = if let Some((chunks, done)) = stream_pair {
+        // Opening assistant role chunk matching `worker.rs`.
+        dst.outbox.push_back(ChatCompletionChunk {
+            id: id.clone(),
+            object: BATCH_CHUNK_OBJECT.to_owned(),
+            created,
+            model: model_id.clone(),
+            choices: vec![ChatCompletionChunkChoice {
+                index: 0,
+                delta: ChatDelta {
+                    role: Some("assistant".into()),
+                    content: None,
+                },
+                finish_reason: None,
+            }],
+        });
+        SlotResponder::Stream {
+            id,
+            created,
+            model: model_id,
+            chunks,
+            done,
+        }
+    } else {
+        SlotResponder::Unary {
+            id,
+            created,
+            model: model_id,
+            ack: unary_ack.expect("unary request has ack"),
+        }
+    };
+
+    dst.phase = SlotPhase::Prefill {
+        prompt: tokens,
+        cursor: prefix_len,
+        req: Box::new(SlotRequestState {
+            prompt_tokens: prompt_len as u32,
+            max_tokens,
+            stop: request.stop,
+            sampler,
+            decoder: encoding_rs::UTF_8.new_decoder(),
+            generated_text: String::with_capacity(max_tokens.min(256).saturating_mul(4)),
+            completion_tokens: 0,
+            admitted_tick: tick,
+            responder,
+        }),
+    };
+    if is_stream {
+        dst.drain_outbox();
     }
 }
 
@@ -1556,6 +2650,7 @@ mod scripted_adapter_tests {
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         }
     }
 
@@ -1924,5 +3019,102 @@ mod perf_helper_tests {
         backoff.record_step(1);
         assert!(backoff.allow_fallback_ngram());
         assert!(backoff.should_draft());
+    }
+
+    #[test]
+    fn ngram_pool_records_looks_up_overwrites_and_evicts() {
+        let mut pool = NgramPool::new(3);
+        let mut out = toks(&[99]);
+        // Miss clears stale buffer.
+        pool.lookup_into(&toks(&[1, 2, 3]), LlamaToken(4), 6, &mut out);
+        assert!(out.is_empty());
+
+        // Short sequence (< 5 tokens) records nothing.
+        pool.record_tokens(&toks(&[1, 2, 3, 4]));
+        assert_eq!(pool.len(), 0);
+
+        // Insert 3 distinct 4-gram keys: `[1,2,3,4] -> [5,6,7]`, `[2,3,4,5] -> [6,7]`, `[3,4,5,6] -> [7]`.
+        pool.record_tokens(&toks(&[1, 2, 3, 4, 5, 6, 7]));
+        assert_eq!(pool.len(), 3);
+        pool.lookup_into(&toks(&[1, 2, 3]), LlamaToken(4), 2, &mut out);
+        assert_eq!(out, toks(&[5, 6]));
+        pool.lookup_into(&toks(&[1, 2, 3]), LlamaToken(4), 6, &mut out);
+        assert_eq!(out, toks(&[5, 6, 7]));
+
+        // Updating an existing single key refreshes its value without growing `len()` or evicting.
+        pool.record_tokens(&toks(&[1, 2, 3, 4, 90]));
+        assert_eq!(pool.len(), 3);
+        pool.lookup_into(&toks(&[1, 2, 3]), LlamaToken(4), 6, &mut out);
+        assert_eq!(out, toks(&[90]));
+
+        // Inserting a 4th distinct key evicts the FIFO-oldest key `[1,2,3,4]`.
+        pool.record_tokens(&toks(&[10, 11, 12, 13, 14]));
+        assert_eq!(pool.len(), 3);
+        pool.lookup_into(&toks(&[1, 2, 3]), LlamaToken(4), 6, &mut out);
+        assert!(out.is_empty());
+        pool.lookup_into(&toks(&[2, 3, 4]), LlamaToken(5), 6, &mut out);
+        assert_eq!(out, toks(&[6, 7]));
+        pool.lookup_into(&toks(&[10, 11, 12]), LlamaToken(13), 6, &mut out);
+        assert_eq!(out, toks(&[14]));
+
+        // Zero-capacity pool is a no-op.
+        let mut disabled = NgramPool::new(0);
+        disabled.record_tokens(&toks(&[1, 2, 3, 4, 5, 6]));
+        assert_eq!(disabled.len(), 0);
+    }
+
+    #[test]
+    fn pick_batch_slot_and_donor_selects_idle_lru_and_active_donor() {
+        let s0 = toks(&[1, 2, 3, 4, 5, 6]);
+        let s1 = toks(&[1, 2, 3, 9, 9]);
+        let s2 = toks(&[50, 51]);
+        let query = toks(&[1, 2, 3, 4, 5, 6]);
+
+        // All slots active -> None.
+        let refs = [s0.as_slice(), s1.as_slice(), s2.as_slice()];
+        assert!(pick_batch_slot_and_donor(&refs, &[false, false, false], &[1, 2, 3], &query).is_none());
+
+        // Idle slot 0 matches 5 (leaves >= 1 token of 6-token query) -> in-place reuse.
+        let plan = pick_batch_slot_and_donor(&refs, &[true, true, true], &[10, 5, 1], &query).unwrap();
+        assert_eq!(
+            plan,
+            SlotAdmissionPlan {
+                dst_slot: 0,
+                donor_slot: Some(0),
+                prefix_len: 5,
+            }
+        );
+
+        // Active slot 0 has strictly longer match (5 vs idle slot 1's 3) -> fork onto LRU idle slot 2.
+        let plan = pick_batch_slot_and_donor(&refs, &[false, true, true], &[10, 8, 2], &query).unwrap();
+        assert_eq!(
+            plan,
+            SlotAdmissionPlan {
+                dst_slot: 2,
+                donor_slot: Some(0),
+                prefix_len: 5,
+            }
+        );
+
+        // No prefix matches anywhere -> fresh prefill onto LRU idle slot 2.
+        let unrelated = toks(&[100, 101, 102]);
+        let plan =
+            pick_batch_slot_and_donor(&refs, &[false, true, true], &[10, 8, 2], &unrelated).unwrap();
+        assert_eq!(
+            plan,
+            SlotAdmissionPlan {
+                dst_slot: 2,
+                donor_slot: None,
+                prefix_len: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn prefill_chunk_cap_protects_active_decode_latency() {
+        assert_eq!(prefill_chunk_cap(1024, false), 1024);
+        assert_eq!(prefill_chunk_cap(1024, true), BATCH_PREFILL_CHUNK_WITH_DECODE);
+        assert_eq!(prefill_chunk_cap(64, true), 64);
+        assert_eq!(prefill_chunk_cap(0, true), 0);
     }
 }

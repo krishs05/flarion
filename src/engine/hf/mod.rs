@@ -137,6 +137,7 @@ mod tests {
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         }
     }
 

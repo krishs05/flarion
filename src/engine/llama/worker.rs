@@ -50,6 +50,47 @@ pub(super) fn run<M: ModelAdapter>(
         }
     }
 
+    if config.parallel_slots.unwrap_or(1) > 1 {
+        let batched = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            adapter.run_batched_loop(&config, &mut cmd_rx)
+        }));
+        match batched {
+            Ok(Ok(true)) => {
+                drop(adapter);
+                info!(model_id = %config.id, "llama batched worker exited cleanly");
+                return;
+            }
+            Ok(Ok(false)) => {
+                info!(
+                    model_id = %config.id,
+                    parallel_slots = config.parallel_slots.unwrap_or(1),
+                    "adapter does not support batched loop; falling back to FIFO"
+                );
+            }
+            Ok(Err(e)) => {
+                poisoned.store(true, Ordering::Release);
+                error!(
+                    model_id = %config.id,
+                    error = %e,
+                    "llama batched worker failed, marking backend poisoned"
+                );
+                crate::metrics::set_backend_poisoned(&config.id, true);
+                drop(adapter);
+                return;
+            }
+            Err(_) => {
+                poisoned.store(true, Ordering::Release);
+                error!(
+                    model_id = %config.id,
+                    "llama batched worker panicked, marking backend poisoned"
+                );
+                crate::metrics::set_backend_poisoned(&config.id, true);
+                drop(adapter);
+                return;
+            }
+        }
+    }
+
     while let Some(cmd) = cmd_rx.blocking_recv() {
         let outcome =
             std::panic::catch_unwind(AssertUnwindSafe(|| dispatch(&mut adapter, &config, cmd)));
@@ -318,6 +359,7 @@ mod tests {
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         }
     }
 
@@ -806,5 +848,64 @@ mod tests {
         handle.join().unwrap();
 
         assert_eq!(sampled_counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_parallel_slots_falls_back_to_fifo_when_unsupported() {
+        let adapter = ScriptedAdapter::new(vec![
+            ScriptStep::Token("Hello".into()),
+            ScriptStep::Token(" batched".into()),
+            ScriptStep::Eog,
+        ]);
+        let (cmd_tx, cmd_rx) = mpsc::channel(32);
+        let poisoned = Arc::new(AtomicBool::new(false));
+        let poisoned_clone = poisoned.clone();
+        let mut config = test_config();
+        config.parallel_slots = Some(4);
+        let handle = std::thread::spawn(move || {
+            run(config, cmd_rx, poisoned_clone, adapter);
+        });
+
+        let (load_tx, load_rx) = oneshot::channel();
+        cmd_tx.send(load_cmd(load_tx)).await.unwrap();
+        load_rx.await.unwrap().unwrap();
+
+        let (chat_tx, chat_rx) = oneshot::channel();
+        let request = crate::api::types::ChatCompletionRequest {
+            model: "test-model".into(),
+            messages: vec![crate::api::types::ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            stream: false,
+            temperature: 0.7,
+            top_p: 0.9,
+            max_tokens: 16,
+            stop: Vec::new(),
+            seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
+        };
+        cmd_tx
+            .send(WorkerCommand::Chat {
+                request,
+                ack: chat_tx,
+            })
+            .await
+            .unwrap();
+
+        let resp = chat_rx.await.unwrap().unwrap();
+        assert_eq!(resp.choices[0].message.content, "Hello batched");
+        assert!(!poisoned.load(Ordering::SeqCst));
+
+        let (sd_tx, sd_rx) = oneshot::channel();
+        cmd_tx
+            .send(WorkerCommand::Shutdown { ack: sd_tx })
+            .await
+            .unwrap();
+        sd_rx.await.unwrap();
+        handle.join().unwrap();
     }
 }

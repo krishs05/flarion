@@ -63,6 +63,7 @@ gpu_layers = 99
 # yarn_orig_ctx = 4096       # YaRN original training context size
 # speculative_ngram = true   # enable pure-Rust n-gram speculative decoding (greedy)
 # speculative_draft_max = 8  # max speculative draft tokens per step (1..=16)
+# parallel_slots = 1         # concurrent continuous-batching slots (1..=64; >1 enables kv_unified)
 # seed = 42
 # Phase 2f: lazy = true defers model load until first request.
 # lazy = true

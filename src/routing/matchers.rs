@@ -52,6 +52,62 @@ pub fn estimate_prompt_tokens(request: &ChatCompletionRequest) -> u32 {
     (chars / 4) as u32
 }
 
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+const FNV1A_PRIME: u64 = 0x100000001b3;
+const PREFIX_HASH_MAX_BYTES: usize = 2048;
+
+/// Compute a fast, O(1)-bounded FNV-1a 64-bit hash over role + content bytes of
+/// `system` messages and the first `user` message, capped at 2,048 bytes total.
+/// Returns `None` if no matching non-empty prefix content is present.
+pub fn compute_prefix_hash(request: &ChatCompletionRequest) -> Option<u64> {
+    let mut hash = FNV1A_OFFSET_BASIS;
+    let mut remaining = PREFIX_HASH_MAX_BYTES;
+    let mut saw_first_user = false;
+    let mut saw_content = false;
+
+    let feed = |hash: &mut u64, remaining: &mut usize, bytes: &[u8]| {
+        let take = bytes.len().min(*remaining);
+        for &b in &bytes[..take] {
+            *hash ^= b as u64;
+            *hash = hash.wrapping_mul(FNV1A_PRIME);
+        }
+        *remaining -= take;
+    };
+
+    for msg in &request.messages {
+        if remaining == 0 {
+            break;
+        }
+        let include = if msg.role == "system" {
+            true
+        } else if msg.role == "user" && !saw_first_user {
+            saw_first_user = true;
+            true
+        } else {
+            false
+        };
+        if !include {
+            continue;
+        }
+        if !msg.content.is_empty() {
+            saw_content = true;
+        }
+        feed(&mut hash, &mut remaining, msg.role.as_bytes());
+        if remaining > 0 {
+            // Delimit role from content to avoid boundary collisions.
+            hash ^= 0u64;
+            hash = hash.wrapping_mul(FNV1A_PRIME);
+            feed(&mut hash, &mut remaining, msg.content.as_bytes());
+        }
+        if remaining > 0 {
+            hash ^= 0xffu64;
+            hash = hash.wrapping_mul(FNV1A_PRIME);
+        }
+    }
+
+    if saw_content { Some(hash) } else { None }
+}
+
 /// A precompiled view of `Matchers` with `content_regex: Option<Regex>`.
 pub struct CompiledMatchers {
     pub stream: Option<bool>,
@@ -325,5 +381,66 @@ mod tests {
             ..Matchers::default()
         };
         assert!(CompiledMatchers::compile(&m).is_err());
+    }
+
+    #[test]
+    fn prefix_hash_is_deterministic_and_stable_across_follow_ups() {
+        let turn1 = req(
+            vec![("system", "You are helpful."), ("user", "First question")],
+            false,
+        );
+        let turn1_dup = req(
+            vec![("system", "You are helpful."), ("user", "First question")],
+            true,
+        );
+        let turn2 = req(
+            vec![
+                ("system", "You are helpful."),
+                ("user", "First question"),
+                ("assistant", "First answer"),
+                ("user", "Follow-up question"),
+            ],
+            false,
+        );
+        let different_first_user = req(
+            vec![("system", "You are helpful."), ("user", "Other question")],
+            false,
+        );
+
+        let h1 = compute_prefix_hash(&turn1).expect("expected hash");
+        assert_eq!(Some(h1), compute_prefix_hash(&turn1_dup));
+        assert_eq!(Some(h1), compute_prefix_hash(&turn2));
+        assert_ne!(Some(h1), compute_prefix_hash(&different_first_user));
+    }
+
+    #[test]
+    fn prefix_hash_caps_at_2048_bytes() {
+        let mut s1 = "a".repeat(2048);
+        s1.push_str("TAIL_ONE");
+        let mut s2 = "a".repeat(2048);
+        s2.push_str("TAIL_TWO");
+
+        let r1 = req(vec![("system", &s1), ("user", "q1")], false);
+        let r2 = req(vec![("system", &s2), ("user", "q2")], false);
+        assert_eq!(compute_prefix_hash(&r1), compute_prefix_hash(&r2));
+        assert!(compute_prefix_hash(&r1).is_some());
+
+        let s3 = format!("b{}", "a".repeat(2050));
+        let r3 = req(vec![("system", &s3), ("user", "q1")], false);
+        assert_ne!(compute_prefix_hash(&r1), compute_prefix_hash(&r3));
+    }
+
+    #[test]
+    fn prefix_hash_returns_none_for_empty_or_assistant_only() {
+        assert!(compute_prefix_hash(&req(vec![], false)).is_none());
+        assert!(compute_prefix_hash(&req(vec![("assistant", "hi")], false)).is_none());
+        assert!(compute_prefix_hash(&req(vec![("system", ""), ("user", "")], false)).is_none());
+    }
+
+    #[test]
+    fn prefix_hash_distinguishes_role_and_content_boundaries() {
+        let r1 = req(vec![("system", "ab"), ("user", "c")], false);
+        let r2 = req(vec![("system", "a"), ("user", "bc")], false);
+        assert_ne!(compute_prefix_hash(&r1), compute_prefix_hash(&r2));
     }
 }

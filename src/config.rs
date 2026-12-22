@@ -411,6 +411,11 @@ pub struct ModelConfig {
     /// Maximum speculative draft tokens per step (valid range: 1..=16).
     #[serde(default)]
     pub speculative_draft_max: Option<usize>,
+    /// Concurrent continuous-batching slots for the local llama.cpp backend
+    /// (`None` or `Some(1)` = single-slot FIFO default; `Some(2..=64)` enables
+    /// multi-slot continuous batching with `kv_unified`). Local backends only.
+    #[serde(default)]
+    pub parallel_slots: Option<u32>,
     pub seed: Option<u32>,
 
     // Cloud-only
@@ -788,6 +793,14 @@ impl FlarionConfig {
                         return Err(ConfigError::InvalidSpeculativeDraftMax {
                             id: m.id.clone(),
                             value: draft_max,
+                        });
+                    }
+                    if let Some(slots) = m.parallel_slots
+                        && !(1..=64).contains(&slots)
+                    {
+                        return Err(ConfigError::InvalidParallelSlots {
+                            id: m.id.clone(),
+                            value: slots,
                         });
                     }
                 }
@@ -1368,6 +1381,8 @@ pub enum ConfigError {
     InvalidRopeFreqScale { id: String, value: f32 },
     #[error("model '{id}': speculative_draft_max must be in 1..=16 (got {value})")]
     InvalidSpeculativeDraftMax { id: String, value: usize },
+    #[error("model '{id}': parallel_slots must be in 1..=64 (got {value})")]
+    InvalidParallelSlots { id: String, value: u32 },
 }
 
 #[cfg(test)]
@@ -1418,6 +1433,7 @@ mod tests {
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         }
     }
 
@@ -1465,6 +1481,7 @@ mod tests {
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         }
     }
 
@@ -1784,6 +1801,7 @@ path = "/tmp/x.gguf"
                 yarn_orig_ctx: None,
                 speculative_ngram: None,
                 speculative_draft_max: None,
+                parallel_slots: None,
             }],
             logging: LoggingConfig::default(),
             ..FlarionConfig::default()
@@ -2811,6 +2829,7 @@ vram_mb = 6000
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         }];
         let err = cfg.validate().unwrap_err();
         assert!(matches!(err, ConfigError::LazyOnlyForLocal { .. }));
@@ -2863,6 +2882,7 @@ vram_mb = 6000
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         }];
         let err = cfg.validate().unwrap_err();
         assert!(matches!(err, ConfigError::VramMbOnlyForLocal { .. }));
@@ -3016,6 +3036,7 @@ vram_mb = 6000
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         }];
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -3079,6 +3100,7 @@ vram_mb = 6000
                 yarn_orig_ctx: None,
                 speculative_ngram: None,
                 speculative_draft_max: None,
+                parallel_slots: None,
             },
             ModelConfig {
                 id: "b".into(),
@@ -3123,6 +3145,7 @@ vram_mb = 6000
                 yarn_orig_ctx: None,
                 speculative_ngram: None,
                 speculative_draft_max: None,
+                parallel_slots: None,
             },
             ModelConfig {
                 id: "c".into(),
@@ -3167,6 +3190,7 @@ vram_mb = 6000
                 yarn_orig_ctx: None,
                 speculative_ngram: None,
                 speculative_draft_max: None,
+                parallel_slots: None,
             },
         ];
 
@@ -3375,6 +3399,7 @@ vram_mb = 6000
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         }];
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -3430,6 +3455,7 @@ vram_mb = 6000
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         }];
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -3578,6 +3604,7 @@ vram_mb = 6000
                 yarn_orig_ctx: None,
                 speculative_ngram: None,
                 speculative_draft_max: None,
+                parallel_slots: None,
             }
         }
 
@@ -3658,6 +3685,7 @@ vram_mb = 6000
                 yarn_orig_ctx: None,
                 speculative_ngram: None,
                 speculative_draft_max: None,
+                parallel_slots: None,
             }
         }
 
@@ -3854,6 +3882,7 @@ path = "/tmp/m.gguf"
             yarn_orig_ctx: None,
             speculative_ngram: None,
             speculative_draft_max: None,
+            parallel_slots: None,
         };
         apply(&mut m);
         m
@@ -4283,5 +4312,59 @@ rope_scaling_type = "none"
             ..FlarionConfig::default()
         };
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn parallel_slots_default_and_deserialize() {
+        let toml_str = r#"
+[server]
+host = "127.0.0.1"
+port = 8080
+
+[[models]]
+id = "default-m"
+backend = "local"
+path = "/tmp/m1.gguf"
+
+[[models]]
+id = "batched-m"
+backend = "local"
+path = "/tmp/m2.gguf"
+parallel_slots = 4
+"#;
+        let cfg: FlarionConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.models[0].parallel_slots, None);
+        assert_eq!(cfg.models[1].parallel_slots, Some(4));
+    }
+
+    #[test]
+    fn validate_parallel_slots_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, b"").unwrap();
+
+        for valid in [1, 4, 64] {
+            let mut m = local_cfg("m", path.clone());
+            m.parallel_slots = Some(valid);
+            let mut cfg = FlarionConfig {
+                models: vec![m],
+                ..FlarionConfig::default()
+            };
+            cfg.validate().unwrap();
+        }
+
+        for invalid in [0, 65] {
+            let mut m = local_cfg("m", path.clone());
+            m.parallel_slots = Some(invalid);
+            let mut cfg = FlarionConfig {
+                models: vec![m],
+                ..FlarionConfig::default()
+            };
+            let err = cfg.validate().unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidParallelSlots { value, .. } if value == invalid),
+                "expected InvalidParallelSlots({invalid}), got: {err:?}"
+            );
+        }
     }
 }
