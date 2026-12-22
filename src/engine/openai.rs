@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::api::types::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse};
 use crate::config::ModelConfig;
@@ -11,6 +12,26 @@ use crate::error::EngineError;
 
 const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 const GROQ_DEFAULT_BASE_URL: &str = "https://api.groq.com/openai/v1";
+
+#[derive(Serialize)]
+struct OpenAIRequest<'a> {
+    model: &'a str,
+    messages: Vec<OpenAIMessage<'a>>,
+    temperature: f32,
+    top_p: f32,
+    max_tokens: u32,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct OpenAIMessage<'a> {
+    role: &'a str,
+    content: &'a str,
+}
 
 pub struct OpenAICompatibleBackend {
     id: String,
@@ -43,6 +64,8 @@ impl OpenAICompatibleBackend {
         let timeout = Duration::from_secs(cfg.timeout_secs.unwrap_or(300));
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(16)
             .build()
             .map_err(|e| {
                 EngineError::ModelLoadFailed(format!("reqwest client build failed: {e}"))
@@ -65,25 +88,32 @@ impl OpenAICompatibleBackend {
         format!("{}/chat/completions", self.base_url.trim_end_matches('/'))
     }
 
-    fn build_body(&self, request: &ChatCompletionRequest, stream: bool) -> Value {
-        let mut body = json!({
-            "model": self.upstream_model,
-            "messages": request.messages.iter().map(|m| json!({
-                "role": m.role,
-                "content": m.content,
-            })).collect::<Vec<_>>(),
-            "temperature": request.temperature,
-            "top_p": request.top_p,
-            "max_tokens": request.max_tokens,
-            "stream": stream,
-        });
-        if !request.stop.is_empty() {
-            body["stop"] = json!(request.stop);
+    fn build_body<'a>(
+        &'a self,
+        request: &'a ChatCompletionRequest,
+        stream: bool,
+    ) -> OpenAIRequest<'a> {
+        OpenAIRequest {
+            model: &self.upstream_model,
+            messages: request
+                .messages
+                .iter()
+                .map(|m| OpenAIMessage {
+                    role: &m.role,
+                    content: &m.content,
+                })
+                .collect(),
+            temperature: request.temperature,
+            top_p: request.top_p,
+            max_tokens: request.max_tokens,
+            stream,
+            stop: if request.stop.is_empty() {
+                None
+            } else {
+                Some(&request.stop)
+            },
+            seed: request.seed,
         }
-        if let Some(seed) = request.seed {
-            body["seed"] = json!(seed);
-        }
-        body
     }
 
     fn upstream_error(&self, status: reqwest::StatusCode, body: &str) -> EngineError {
@@ -390,7 +420,7 @@ mod tests {
             stop: vec![],
             seed: None,
         };
-        let body = backend.build_body(&req, false);
+        let body = serde_json::to_value(backend.build_body(&req, false)).unwrap();
         assert_eq!(body["model"], "gpt-4o");
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "hi");
@@ -416,7 +446,7 @@ mod tests {
             stop: vec!["END".into()],
             seed: Some(42),
         };
-        let body = backend.build_body(&req, true);
+        let body = serde_json::to_value(backend.build_body(&req, true)).unwrap();
         assert_eq!(body["stream"], true);
         assert_eq!(body["stop"][0], "END");
         assert_eq!(body["seed"], 42);

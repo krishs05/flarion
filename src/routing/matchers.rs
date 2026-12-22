@@ -70,6 +70,11 @@ impl CompiledMatchers {
             Some(pat) => Some(Regex::new(pat)?),
             None => None,
         };
+        let header_equals = m
+            .header_equals
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect();
         Ok(Self {
             stream: m.stream,
             prompt_tokens_gte: m.prompt_tokens_gte,
@@ -78,7 +83,7 @@ impl CompiledMatchers {
             message_count_lte: m.message_count_lte,
             has_system_prompt: m.has_system_prompt,
             content_regex,
-            header_equals: m.header_equals.clone(),
+            header_equals,
         })
     }
 
@@ -133,13 +138,17 @@ impl CompiledMatchers {
                 return false;
             }
         }
-        for (k, v) in &self.header_equals {
-            let key_lower = k.to_ascii_lowercase();
+        for (key_lower, v) in &self.header_equals {
             let actual = ctx
                 .headers
-                .iter()
-                .find(|(hk, _)| hk.to_ascii_lowercase() == key_lower)
-                .map(|(_, hv)| hv.as_str());
+                .get(key_lower)
+                .map(String::as_str)
+                .or_else(|| {
+                    ctx.headers
+                        .iter()
+                        .find(|(hk, _)| hk.eq_ignore_ascii_case(key_lower))
+                        .map(|(_, hv)| hv.as_str())
+                });
             if actual != Some(v.as_str()) {
                 return false;
             }

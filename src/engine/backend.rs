@@ -36,6 +36,12 @@ pub trait InferenceBackend: Send + Sync {
         8192
     }
 
+    /// Whether this backend inspects HTTP request headers during dispatch.
+    /// Returning false lets the HTTP handler skip allocating a header map.
+    fn needs_headers(&self) -> bool {
+        false
+    }
+
     /// Gracefully shut down this backend, cancelling any in-flight work
     /// within `grace`. Default is a no-op — only backends that own
     /// non-async resources (e.g. OS-thread workers) need to override.

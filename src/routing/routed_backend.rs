@@ -27,8 +27,19 @@ impl RoutedBackend {
         }
     }
 
+    fn route_uses_headers(&self) -> bool {
+        self.route
+            .rules
+            .iter()
+            .any(|r| !r.matchers.header_equals.is_empty())
+    }
+
     fn select_rule<'a>(&'a self, request: &ChatCompletionRequest) -> Option<&'a CompiledRule> {
-        let headers = REQUEST_HEADERS.try_with(|h| h.clone()).unwrap_or_default();
+        let headers = if self.route_uses_headers() {
+            REQUEST_HEADERS.try_with(|h| h.clone()).unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
         self.select_rule_with_headers(request, headers)
     }
 
@@ -60,7 +71,7 @@ impl InferenceBackend for RoutedBackend {
 
     async fn chat_completion(
         &self,
-        request: ChatCompletionRequest,
+        mut request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, EngineError> {
         let rule = self
             .select_rule(&request)
@@ -84,14 +95,29 @@ impl InferenceBackend for RoutedBackend {
         let mut attempts: Vec<(String, Box<EngineError>)> = Vec::new();
         let mut fallback_count: u32 = 0;
 
+        let last_idx = rule.targets.len().saturating_sub(1);
         for (idx, backend) in rule.targets.iter().enumerate() {
             let backend_id = rule.target_ids[idx].clone();
+            let req = if idx == last_idx {
+                std::mem::replace(
+                    &mut request,
+                    ChatCompletionRequest {
+                        model: String::new(),
+                        messages: Vec::new(),
+                        stream: false,
+                        temperature: 0.0,
+                        top_p: 0.0,
+                        max_tokens: 0,
+                        stop: Vec::new(),
+                        seed: None,
+                    },
+                )
+            } else {
+                request.clone()
+            };
             let start = Instant::now();
-            let result = tokio::time::timeout(
-                rule.first_token_timeout,
-                backend.chat_completion(request.clone()),
-            )
-            .await;
+            let result =
+                tokio::time::timeout(rule.first_token_timeout, backend.chat_completion(req)).await;
 
             let outcome = match result {
                 Ok(inner) => inner,
@@ -308,6 +334,10 @@ impl InferenceBackend for RoutedBackend {
 
     fn provider(&self) -> &'static str {
         "route"
+    }
+
+    fn needs_headers(&self) -> bool {
+        self.route_uses_headers()
     }
 
     fn max_tokens_cap(&self) -> u32 {

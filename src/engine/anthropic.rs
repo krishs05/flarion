@@ -43,6 +43,8 @@ impl AnthropicBackend {
         let timeout = Duration::from_secs(cfg.timeout_secs.unwrap_or(300));
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .tcp_nodelay(true)
+            .pool_max_idle_per_host(16)
             .build()
             .map_err(|e| {
                 EngineError::ModelLoadFailed(format!("reqwest client build failed: {e}"))

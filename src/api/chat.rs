@@ -180,8 +180,11 @@ pub async fn chat_completions(
 
         let (tx, rx) = tokio::sync::mpsc::channel::<ChatCompletionChunk>(256);
         let backend_clone = backend.clone();
-        let request_clone = request.clone();
-        let header_map = headers_to_map(&headers);
+        let header_map = if backend.needs_headers() {
+            headers_to_map(&headers)
+        } else {
+            std::collections::HashMap::new()
+        };
 
         // Surface a terminal failure (if any) from the background task to the
         // SSE stream. A oneshot is enough: only the first failure matters.
@@ -191,9 +194,7 @@ pub async fn chat_completions(
             let (result, _trace) = with_trace(async move {
                 REQUEST_HEADERS
                     .scope(header_map, async move {
-                        backend_clone
-                            .chat_completion_stream(request_clone, tx)
-                            .await
+                        backend_clone.chat_completion_stream(request, tx).await
                     })
                     .await
             })
@@ -289,7 +290,11 @@ pub async fn chat_completions(
             }).await;
         }
 
-        let header_map = headers_to_map(&headers);
+        let header_map = if backend.needs_headers() {
+            headers_to_map(&headers)
+        } else {
+            std::collections::HashMap::new()
+        };
         let (result, trace) = with_trace(async move {
             REQUEST_HEADERS
                 .scope(
