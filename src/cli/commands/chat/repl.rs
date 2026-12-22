@@ -95,6 +95,7 @@ pub async fn run(args: super::ChatArgs) -> anyhow::Result<()> {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
 
         let collected = send_and_stream(&client, req).await;

@@ -568,6 +568,16 @@ impl InferenceBackend for LlamaBackend {
         self.ensure_loaded().await
     }
 
+    async fn validate(&self, request: &ChatCompletionRequest) -> Result<(), EngineError> {
+        inference::resolve_grammar_gbnf(request.response_format.as_ref())
+            .map(|_| ())
+            .map_err(|_| {
+                EngineError::UnsupportedRequest(
+                    "response_format.json_schema.schema: invalid or unsupported JSON Schema".into(),
+                )
+            })
+    }
+
     async fn chat_completion(
         &self,
         request: ChatCompletionRequest,
@@ -788,6 +798,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         }
     }
 

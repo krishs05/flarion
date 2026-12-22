@@ -109,6 +109,7 @@ pub async fn run(args: ChatArgs) -> anyhow::Result<()> {
         top_k: None,
         min_p: None,
         repeat_penalty: None,
+        ..Default::default()
     };
 
     if use_streaming {

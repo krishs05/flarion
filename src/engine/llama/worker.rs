@@ -457,6 +457,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::Chat {
@@ -514,6 +515,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::ChatStream {
@@ -586,6 +588,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::ChatStream {
@@ -655,6 +658,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
 
         let (tx1, rx1) = oneshot::channel();
@@ -727,6 +731,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::Chat {
@@ -775,6 +780,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::Chat {
@@ -827,6 +833,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::ChatStream {
@@ -887,6 +894,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::Chat {

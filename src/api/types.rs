@@ -1,28 +1,146 @@
 use serde::{Deserialize, Serialize};
 
+/// A validated chat request with defaults applied. Clients send the looser
+/// [`RawChatRequest`] form.
 #[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(try_from = "RawChatRequest")]
 pub struct ChatCompletionRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
-    #[serde(default)]
     pub stream: bool,
-    #[serde(default = "default_temperature")]
     pub temperature: f32,
-    #[serde(default = "default_top_p")]
     pub top_p: f32,
-    #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
-    #[serde(default)]
     pub stop: Vec<String>,
     pub seed: Option<u32>,
-    #[serde(default)]
     pub response_format: Option<ResponseFormat>,
-    #[serde(default)]
     pub top_k: Option<i32>,
-    #[serde(default)]
     pub min_p: Option<f32>,
-    #[serde(default)]
     pub repeat_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
+}
+
+impl Default for ChatCompletionRequest {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            messages: Vec::new(),
+            stream: false,
+            temperature: 0.7,
+            top_p: 0.9,
+            max_tokens: 2048,
+            stop: Vec::new(),
+            seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+        }
+    }
+}
+
+/// The request as OpenAI clients send it: every optional field may be absent
+/// or `null`. Fields that would change the output but have no support here are
+/// listed so they can be refused; unknown fields are ignored.
+#[derive(Deserialize)]
+struct RawChatRequest {
+    model: String,
+    messages: Vec<ChatMessage>,
+    stream: Option<bool>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    max_tokens: Option<u32>,
+    max_completion_tokens: Option<u32>,
+    stop: Option<StopSequences>,
+    seed: Option<i64>,
+    response_format: Option<ResponseFormat>,
+    top_k: Option<i32>,
+    min_p: Option<f32>,
+    repeat_penalty: Option<f32>,
+    frequency_penalty: Option<f32>,
+    presence_penalty: Option<f32>,
+    n: Option<u32>,
+    logprobs: Option<bool>,
+    top_logprobs: Option<u32>,
+    logit_bias: Option<serde_json::Map<String, serde_json::Value>>,
+    functions: Option<serde_json::Value>,
+    function_call: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "expected a string or a list of strings")]
+enum StopSequences {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl TryFrom<RawChatRequest> for ChatCompletionRequest {
+    type Error = String;
+
+    fn try_from(raw: RawChatRequest) -> Result<Self, String> {
+        if let Some(n) = raw.n
+            && n != 1
+        {
+            return Err(format!("n: only 1 choice per request is supported, got {n}"));
+        }
+        if raw.logprobs == Some(true) || raw.top_logprobs.is_some_and(|n| n > 0) {
+            return Err("logprobs: log probabilities are not supported".into());
+        }
+        if raw.logit_bias.is_some_and(|m| !m.is_empty()) {
+            return Err("logit_bias: not supported".into());
+        }
+        if raw.functions.is_some() || raw.function_call.is_some() {
+            return Err("functions, function_call: deprecated, use tools and tool_choice".into());
+        }
+        for (name, value) in [
+            ("frequency_penalty", raw.frequency_penalty),
+            ("presence_penalty", raw.presence_penalty),
+        ] {
+            if value.is_some_and(|v| !(-2.0..=2.0).contains(&v)) {
+                return Err(format!("{name}: must be between -2 and 2"));
+            }
+        }
+        if let Some(ResponseFormat::JsonSchema { json_schema }) = &raw.response_format
+            && !json_schema.schema.is_object()
+        {
+            return Err("response_format.json_schema.schema: must be a JSON Schema object".into());
+        }
+
+        let defaults = Self::default();
+        let mut stop = match raw.stop {
+            None => Vec::new(),
+            Some(StopSequences::One(s)) => vec![s],
+            Some(StopSequences::Many(list)) => list,
+        };
+        // Every text ends with "", so an empty sequence would stop at once.
+        stop.retain(|s| !s.is_empty());
+
+        Ok(Self {
+            model: raw.model,
+            messages: raw.messages,
+            stream: raw.stream.unwrap_or(defaults.stream),
+            temperature: raw.temperature.unwrap_or(defaults.temperature),
+            top_p: raw.top_p.unwrap_or(defaults.top_p),
+            max_tokens: raw
+                .max_completion_tokens
+                .or(raw.max_tokens)
+                .unwrap_or(defaults.max_tokens),
+            stop,
+            // Samplers take 32 bits. Truncating keeps equal seeds equal.
+            seed: raw.seed.map(|s| s as u32),
+            response_format: raw.response_format,
+            top_k: raw.top_k,
+            min_p: raw.min_p,
+            repeat_penalty: raw.repeat_penalty,
+            frequency_penalty: raw.frequency_penalty,
+            presence_penalty: raw.presence_penalty,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -42,20 +160,70 @@ pub struct JsonSchemaSpec {
     pub strict: Option<bool>,
 }
 
-fn default_temperature() -> f32 {
-    0.7
-}
-fn default_top_p() -> f32 {
-    0.9
-}
-fn default_max_tokens() -> u32 {
-    2048
-}
-
 #[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(try_from = "RawChatMessage")]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+}
+
+#[derive(Deserialize)]
+struct RawChatMessage {
+    role: String,
+    content: Option<MessageContent>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "expected a string or a list of content parts")]
+enum MessageContent {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+#[derive(Deserialize)]
+struct ContentPart {
+    #[serde(rename = "type")]
+    kind: String,
+    text: Option<String>,
+}
+
+impl MessageContent {
+    fn into_text(self) -> Result<String, String> {
+        let parts = match self {
+            MessageContent::Text(text) => return Ok(text),
+            MessageContent::Parts(parts) => parts,
+        };
+        let mut out = String::new();
+        for (i, part) in parts.into_iter().enumerate() {
+            match (part.kind.as_str(), part.text) {
+                ("text", Some(text)) => out.push_str(&text),
+                ("text", None) => return Err(format!("content[{i}]: missing text")),
+                (other, _) => {
+                    return Err(format!(
+                        "content[{i}]: type '{other}' is not supported, only text parts are accepted"
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl TryFrom<RawChatMessage> for ChatMessage {
+    type Error = String;
+
+    fn try_from(raw: RawChatMessage) -> Result<Self, String> {
+        let content = match raw.content {
+            Some(content) => content.into_text()?,
+            // Assistant turns that only call tools have no content.
+            None if raw.role == "assistant" => String::new(),
+            None => return Err(format!("content: required for role '{}'", raw.role)),
+        };
+        Ok(Self {
+            role: raw.role,
+            content,
+        })
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

@@ -23,7 +23,10 @@ impl<'a> MatchContext<'a> {
         headers: HashMap<String, String>,
     ) -> Self {
         let prompt_tokens = estimate_prompt_tokens(request);
-        let has_system_prompt = request.messages.iter().any(|m| m.role == "system");
+        let has_system_prompt = request
+            .messages
+            .iter()
+            .any(|m| m.role == "system" || m.role == "developer");
         let last_user_content = request
             .messages
             .iter()
@@ -78,7 +81,7 @@ pub fn compute_prefix_hash(request: &ChatCompletionRequest) -> Option<u64> {
         if remaining == 0 {
             break;
         }
-        let include = if msg.role == "system" {
+        let include = if msg.role == "system" || msg.role == "developer" {
             true
         } else if msg.role == "user" && !saw_first_user {
             saw_first_user = true;
@@ -238,6 +241,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         }
     }
 

@@ -182,6 +182,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         let err = backend.chat_completion(req).await.unwrap_err();
         assert!(matches!(err, crate::error::EngineError::NotImplemented(_)));

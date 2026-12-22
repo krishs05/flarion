@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::types::{
     ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice, ChatCompletionRequest,
-    ChatCompletionResponse, ChatDelta, ChatMessage, Usage,
+    ChatCompletionResponse, ChatDelta, ChatMessage, ResponseFormat, Usage,
 };
 use crate::config::ModelConfig;
 use crate::engine::backend::{InferenceBackend, ModelInfo};
@@ -210,7 +210,7 @@ fn to_anthropic_request(
 
     for m in &req.messages {
         match m.role.as_str() {
-            "system" => {
+            "system" | "developer" => {
                 system = Some(match system.take() {
                     Some(prev) => format!("{prev}\n\n{}", m.content),
                     None => m.content.clone(),
@@ -289,6 +289,25 @@ fn from_anthropic_response(
 #[async_trait::async_trait]
 impl InferenceBackend for AnthropicBackend {
     async fn load(&self) -> Result<(), EngineError> {
+        Ok(())
+    }
+
+    async fn validate(&self, request: &ChatCompletionRequest) -> Result<(), EngineError> {
+        let unsupported = |what: &str| {
+            Err(EngineError::UnsupportedRequest(format!(
+                "{what}: not supported for Anthropic models"
+            )))
+        };
+        if !matches!(
+            request.response_format,
+            None | Some(ResponseFormat::Text)
+        ) {
+            return unsupported("response_format");
+        }
+        let set = |penalty: Option<f32>| penalty.is_some_and(|p| p != 0.0);
+        if set(request.frequency_penalty) || set(request.presence_penalty) {
+            return unsupported("frequency_penalty, presence_penalty");
+        }
         Ok(())
     }
 
@@ -516,6 +535,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         }
     }
 

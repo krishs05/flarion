@@ -43,6 +43,7 @@ pub struct MockBackend {
     call_count: AtomicUsize,
     max_tokens_cap_override: Option<u32>,
     cancel_observed: Arc<AtomicBool>,
+    refusal: Option<String>,
 }
 
 impl MockBackend {
@@ -54,6 +55,7 @@ impl MockBackend {
             call_count: AtomicUsize::new(0),
             max_tokens_cap_override: None,
             cancel_observed: Arc::new(AtomicBool::new(false)),
+            refusal: None,
         }
     }
 
@@ -67,12 +69,19 @@ impl MockBackend {
             call_count: AtomicUsize::new(0),
             max_tokens_cap_override: None,
             cancel_observed: Arc::new(AtomicBool::new(false)),
+            refusal: None,
         }
     }
 
     /// Override the max_tokens cap. Call before wrapping the mock in `Arc`.
     pub fn with_max_tokens_cap(mut self, cap: u32) -> Self {
         self.max_tokens_cap_override = Some(cap);
+        self
+    }
+
+    /// Make `validate` refuse every request with `message`.
+    pub fn with_refusal(mut self, message: &str) -> Self {
+        self.refusal = Some(message.into());
         self
     }
 
@@ -149,6 +158,11 @@ impl MockBackend {
         self.call_count.load(Ordering::SeqCst)
     }
 
+    /// The behavior this mock was built with, for reuse in `with_behaviors`.
+    pub fn behavior(&self) -> MockBehavior {
+        self.behaviors.lock().unwrap()[0].clone()
+    }
+
     fn next_behavior(&self) -> MockBehavior {
         let behaviors = self.behaviors.lock().unwrap();
         let idx = self
@@ -186,6 +200,7 @@ impl MockBackend {
             EngineError::ModelUnavailable(msg) => EngineError::ModelUnavailable(msg.clone()),
             EngineError::BackendBusy => EngineError::BackendBusy,
             EngineError::NotImplemented(msg) => EngineError::NotImplemented(msg.clone()),
+            EngineError::UnsupportedRequest(msg) => EngineError::UnsupportedRequest(msg.clone()),
         }
     }
 }
@@ -194,6 +209,13 @@ impl MockBackend {
 impl InferenceBackend for MockBackend {
     async fn load(&self) -> Result<(), EngineError> {
         Ok(())
+    }
+
+    async fn validate(&self, _request: &ChatCompletionRequest) -> Result<(), EngineError> {
+        match &self.refusal {
+            Some(msg) => Err(EngineError::UnsupportedRequest(msg.clone())),
+            None => Ok(()),
+        }
     }
 
     async fn chat_completion(
@@ -350,6 +372,7 @@ mod self_tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         }
     }
 

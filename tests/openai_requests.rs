@@ -1,0 +1,248 @@
+//! Request shapes that OpenAI clients send, and the errors they get back.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use flarion::api::types::ChatCompletionRequest;
+use flarion::config::{FlarionConfig, ModelConfig};
+use flarion::engine::backend::InferenceBackend;
+use flarion::engine::llama::LlamaBackend;
+use flarion::engine::registry::BackendRegistry;
+use flarion::engine::scheduling::Scheduler;
+use flarion::engine::testing::MockBackend;
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+fn app(backend: Arc<dyn InferenceBackend>) -> axum::Router {
+    let mut registry = BackendRegistry::new();
+    registry.insert("mock".into(), backend);
+    let config = FlarionConfig::default();
+    flarion::server::create_router(Arc::new(registry), &config.server, &config.metrics, None)
+}
+
+fn model_config(toml: &str) -> ModelConfig {
+    toml::from_str(toml).unwrap()
+}
+
+/// A local backend whose model file does not exist: requests that pass
+/// validation fail later, with a 500.
+fn local() -> Arc<dyn InferenceBackend> {
+    let cfg = model_config("id = 'mock'\nbackend = 'local'\npath = '/nonexistent/model.gguf'\n");
+    Arc::new(
+        LlamaBackend::new(
+            &cfg,
+            Scheduler::new(vec![0]),
+            0,
+            Arc::new(tokio::sync::Mutex::new(())),
+        )
+        .unwrap(),
+    )
+}
+
+async fn send_raw(app: axum::Router, content_type: &str, body: String) -> (StatusCode, Value) {
+    let resp = app
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", content_type)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+/// Send a one-message request with `extra` fields merged in.
+async fn send(backend: Arc<dyn InferenceBackend>, extra: Value) -> (StatusCode, Value) {
+    let mut body = json!({"model": "mock", "messages": [{"role": "user", "content": "hi"}]});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    send_raw(app(backend), "application/json", body.to_string()).await
+}
+
+fn mock() -> Arc<dyn InferenceBackend> {
+    Arc::new(MockBackend::succeeding("mock", "ok"))
+}
+
+fn assert_rejected((status, body): (StatusCode, Value), needle: &str) {
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains(needle), "{needle:?} not in {message:?}");
+}
+
+fn parse(extra: Value) -> Result<ChatCompletionRequest, String> {
+    let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    serde_json::from_value(body).map_err(|e| e.to_string())
+}
+
+#[test]
+fn null_means_default() {
+    let req = parse(json!({
+        "stream": null, "temperature": null, "top_p": null, "max_tokens": null,
+        "max_completion_tokens": null, "stop": null, "seed": null, "response_format": null,
+        "top_k": null, "min_p": null, "repeat_penalty": null, "frequency_penalty": null,
+        "presence_penalty": null, "n": null, "logprobs": null, "top_logprobs": null,
+        "logit_bias": null, "functions": null, "function_call": null,
+    }))
+    .unwrap();
+    let absent = parse(json!({})).unwrap();
+    assert_eq!(format!("{req:?}"), format!("{absent:?}"));
+    assert_eq!(
+        (req.temperature, req.top_p, req.max_tokens, req.stream),
+        (0.7, 0.9, 2048, false)
+    );
+}
+
+#[test]
+fn stop_takes_a_string_or_a_list() {
+    assert_eq!(parse(json!({"stop": "END"})).unwrap().stop, ["END"]);
+    assert_eq!(parse(json!({"stop": ["a", "b"]})).unwrap().stop, ["a", "b"]);
+    // "" would match right away and cut the reply to one token.
+    assert!(parse(json!({"stop": ""})).unwrap().stop.is_empty());
+    let err = parse(json!({"stop": 3})).unwrap_err();
+    assert!(err.contains("expected a string or a list of strings"), "{err}");
+}
+
+#[test]
+fn max_completion_tokens_wins() {
+    let max = |v| parse(v).unwrap().max_tokens;
+    assert_eq!(max(json!({"max_completion_tokens": 7})), 7);
+    assert_eq!(max(json!({"max_tokens": 9, "max_completion_tokens": 7})), 7);
+    assert_eq!(max(json!({"max_tokens": 9, "max_completion_tokens": null})), 9);
+}
+
+#[test]
+fn seeds_beyond_32_bits_are_accepted() {
+    assert_eq!(parse(json!({"seed": 42})).unwrap().seed, Some(42));
+    let big = |v: i64| parse(json!({"seed": v})).unwrap().seed;
+    assert_eq!(big(1 << 40 | 5), Some(5));
+    assert_eq!(big(-1), Some(u32::MAX));
+}
+
+#[test]
+fn a_request_survives_its_own_serialization() {
+    let req = parse(json!({"stop": "x", "frequency_penalty": 0.5, "seed": 1})).unwrap();
+    let back: ChatCompletionRequest =
+        serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+    assert_eq!(format!("{req:?}"), format!("{back:?}"));
+}
+
+#[test]
+fn message_content_forms() {
+    let content = |msg: Value| {
+        parse(json!({"messages": [msg]})).map(|r| r.messages[0].content.clone())
+    };
+    let parts = json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]);
+    assert_eq!(content(json!({"role": "user", "content": parts})).unwrap(), "ab");
+    assert_eq!(content(json!({"role": "assistant", "content": null})).unwrap(), "");
+    assert_eq!(content(json!({"role": "assistant"})).unwrap(), "");
+    let err = content(json!({"role": "user", "content": null})).unwrap_err();
+    assert!(err.contains("content: required for role 'user'"), "{err}");
+}
+
+#[tokio::test]
+async fn harmless_fields_are_accepted() {
+    let (status, body) = send(
+        mock(),
+        json!({
+            "n": 1, "logprobs": false, "user": "u", "metadata": {"a": "b"},
+            "stream_options": null, "logit_bias": {}, "some_future_field": [1],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["choices"][0]["message"]["content"], "ok");
+}
+
+#[tokio::test]
+async fn unsupported_fields_get_a_precise_400() {
+    for (extra, needle) in [
+        (json!({"n": 2}), "n: only 1 choice"),
+        (json!({"logprobs": true}), "logprobs"),
+        (json!({"top_logprobs": 3}), "logprobs"),
+        (json!({"logit_bias": {"5": 1}}), "logit_bias"),
+        (json!({"functions": []}), "use tools"),
+        (json!({"frequency_penalty": 3}), "frequency_penalty: must be"),
+        (json!({"presence_penalty": -2.5}), "presence_penalty: must be"),
+        (json!({"temperature": "hot"}), "temperature: invalid type"),
+        (json!({"response_format": {"type": "xml"}}), "unknown variant `xml`"),
+        (json!({"response_format": {"type": "json_schema"}}), "missing field `json_schema`"),
+        (
+            json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x"}}}),
+            "must be a JSON Schema object",
+        ),
+        (
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "what is this"},
+                {"type": "image_url", "image_url": {"url": "data:"}},
+            ]}]}),
+            "messages[0]: content[1]: type 'image_url' is not supported",
+        ),
+        (
+            json!({"messages": [{"role": "user", "content": [{"type": "input_audio"}]}]}),
+            "type 'input_audio' is not supported",
+        ),
+    ] {
+        assert_rejected(send(mock(), extra).await, needle);
+    }
+}
+
+#[tokio::test]
+async fn body_errors_use_the_openai_envelope() {
+    let json = "application/json";
+    assert_rejected(send_raw(app(mock()), json, "{".into()).await, "JSON");
+    assert_rejected(send_raw(app(mock()), json, "{}".into()).await, "missing field `model`");
+
+    let (status, body) = send_raw(app(mock()), "text/plain", "{}".into()).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+
+    let (status, body) = send_raw(app(mock()), json, " ".repeat(2 << 20)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn schemas_the_grammar_cannot_express_get_a_400() {
+    let format = |schema: Value| {
+        json!({"response_format": {"type": "json_schema",
+            "json_schema": {"name": "x", "schema": schema}}})
+    };
+    for schema in [
+        json!({"type": "strng"}),
+        json!({"type": "object", "properties": {"a": {"$ref": "#/$defs/missing"}}}),
+    ] {
+        for stream in [false, true] {
+            let mut extra = format(schema.clone());
+            extra["stream"] = json!(stream);
+            assert_rejected(send(local(), extra).await, "invalid or unsupported JSON Schema");
+        }
+    }
+    // A good schema passes validation; only the missing model file stops it.
+    let (status, _) = send(local(), format(json!({"type": "object"}))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn anthropic_refuses_parameters_it_would_drop() {
+    use flarion::engine::anthropic::AnthropicBackend;
+    let backend = || -> Arc<dyn InferenceBackend> {
+        let cfg = model_config("id = 'mock'\nbackend = 'anthropic'\napi_key = 'k'\n");
+        Arc::new(AnthropicBackend::new(&cfg).unwrap())
+    };
+    for (extra, needle) in [
+        (json!({"response_format": {"type": "json_object"}}), "response_format: not supported"),
+        (json!({"presence_penalty": 1, "stream": true}), "presence_penalty: not supported"),
+    ] {
+        assert_rejected(send(backend(), extra).await, needle);
+    }
+}

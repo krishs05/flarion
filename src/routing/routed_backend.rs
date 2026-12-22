@@ -233,6 +233,25 @@ impl InferenceBackend for RoutedBackend {
         Ok(())
     }
 
+    /// A route can serve a request when any target of the matching rule can;
+    /// dispatch skips the targets that cannot.
+    async fn validate(&self, request: &ChatCompletionRequest) -> Result<(), EngineError> {
+        let Some(rule) = self
+            .select_rule(request)
+            .or_else(|| self.route.rules.first())
+        else {
+            return Ok(());
+        };
+        let mut first_err = None;
+        for target in &rule.targets {
+            match target.validate(request).await {
+                Ok(()) => return Ok(()),
+                Err(e) => first_err = first_err.or(Some(e)),
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    }
+
     async fn chat_completion(
         &self,
         mut request: ChatCompletionRequest,
@@ -272,25 +291,14 @@ impl InferenceBackend for RoutedBackend {
             let idx = candidate_target_index(pos, preferred_idx);
             let backend = &rule.targets[idx];
             let backend_id = rule.target_ids[idx].clone();
+            if let Err(err) = backend.validate(&request).await {
+                attempts.push((backend_id, Box::new(err)));
+                fallback_count += 1;
+                continue;
+            }
             let _in_flight_guard = self.acquire_in_flight(&backend_id);
             let req = if pos == last_pos {
-                std::mem::replace(
-                    &mut request,
-                    ChatCompletionRequest {
-                        model: String::new(),
-                        messages: Vec::new(),
-                        stream: false,
-                        temperature: 0.0,
-                        top_p: 0.0,
-                        max_tokens: 0,
-                        stop: Vec::new(),
-                        seed: None,
-                        response_format: None,
-                        top_k: None,
-                        min_p: None,
-                        repeat_penalty: None,
-                    },
-                )
+                std::mem::take(&mut request)
             } else {
                 request.clone()
             };
@@ -408,6 +416,11 @@ impl InferenceBackend for RoutedBackend {
             let idx = candidate_target_index(pos, preferred_idx);
             let backend = &rule.targets[idx];
             let backend_id = rule.target_ids[idx].clone();
+            if let Err(err) = backend.validate(&request).await {
+                attempts.push((backend_id, Box::new(err)));
+                fallback_count += 1;
+                continue;
+            }
             let _in_flight_guard = self.acquire_in_flight(&backend_id);
             let (internal_tx, mut internal_rx) =
                 tokio::sync::mpsc::channel::<ChatCompletionChunk>(256);
@@ -577,6 +590,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         }
     }
 
@@ -616,6 +630,37 @@ mod tests {
         )]);
         let resp = routed.chat_completion(req(false)).await.unwrap();
         assert_eq!(resp.choices[0].message.content, "ok");
+    }
+
+    #[tokio::test]
+    async fn targets_that_cannot_serve_the_request_are_skipped() {
+        let picky = || Arc::new(MockBackend::succeeding("a", "from-a").with_refusal("no tools"));
+        let able = MockBackend::with_behaviors(
+            "b",
+            vec![
+                MockBackend::succeeding("b", "from-b").behavior(),
+                MockBackend::streaming_chunks("b", vec!["from-b".into()]).behavior(),
+            ],
+        );
+        let second = Duration::from_secs(1);
+        let backend = route(vec![rule(
+            "r",
+            vec![picky(), Arc::new(able)],
+            vec!["a", "b"],
+            second,
+        )]);
+        backend.validate(&req(false)).await.unwrap();
+        let resp = backend.chat_completion(req(false)).await.unwrap();
+        assert_eq!(resp.choices[0].message.content, "from-b");
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        backend.chat_completion_stream(req(true), tx).await.unwrap();
+        let first = rx.recv().await.unwrap();
+        assert_eq!(first.choices[0].delta.content.as_deref(), Some("from-b"));
+
+        let none_able = route(vec![rule("r", vec![picky()], vec!["a"], second)]);
+        let err = none_able.validate(&req(false)).await.unwrap_err();
+        assert!(matches!(err, EngineError::UnsupportedRequest(m) if m == "no tools"));
     }
 
     #[tokio::test]

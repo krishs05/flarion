@@ -9,6 +9,7 @@ use std::time::Instant;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::api::extract::ApiJson;
 use crate::api::types::{ChatCompletionChunk, ChatCompletionRequest};
 use crate::error::ApiError;
 
@@ -115,7 +116,7 @@ impl Drop for InFlightStreamGuard {
 pub async fn chat_completions(
     State(state): State<crate::server::ApiState>,
     headers: HeaderMap,
-    Json(mut request): Json<ChatCompletionRequest>,
+    ApiJson(mut request): ApiJson<ChatCompletionRequest>,
 ) -> Result<axum::response::Response, ApiError> {
     let start = Instant::now();
     let registry = state.registry.clone();
@@ -144,6 +145,16 @@ pub async fn chat_completions(
     if request.max_tokens > cap {
         request.max_tokens = cap;
     }
+
+    let header_map = if backend.needs_headers() {
+        headers_to_map(&headers)
+    } else {
+        std::collections::HashMap::new()
+    };
+    // Routes pick their targets by header, so validation sees them too.
+    REQUEST_HEADERS
+        .scope(header_map.clone(), backend.validate(&request))
+        .await?;
 
     let prompt_tokens = estimate_prompt_tokens(&request) as f64;
     let model_id = request.model.clone();
@@ -184,11 +195,6 @@ pub async fn chat_completions(
 
         let (tx, rx) = tokio::sync::mpsc::channel::<ChatCompletionChunk>(256);
         let backend_clone = backend.clone();
-        let header_map = if backend.needs_headers() {
-            headers_to_map(&headers)
-        } else {
-            std::collections::HashMap::new()
-        };
 
         // Surface a terminal failure (if any) from the background task to the
         // SSE stream. A oneshot is enough: only the first failure matters.
@@ -295,11 +301,6 @@ pub async fn chat_completions(
             }).await;
         }
 
-        let header_map = if backend.needs_headers() {
-            headers_to_map(&headers)
-        } else {
-            std::collections::HashMap::new()
-        };
         let (result, trace) = with_trace(async move {
             REQUEST_HEADERS
                 .scope(
@@ -551,6 +552,7 @@ mod admin_emission_tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         }
     }
 
@@ -568,7 +570,7 @@ mod admin_emission_tests {
         let _resp = chat_completions(
             State(state),
             HeaderMap::new(),
-            Json(mk_request("m", false)),
+            ApiJson(mk_request("m", false)),
         ).await.unwrap();
 
         let events = admin.tracker.tail(10).await;
@@ -587,7 +589,7 @@ mod admin_emission_tests {
         let _resp = chat_completions(
             State(state),
             HeaderMap::new(),
-            Json(mk_request("m", false)),
+            ApiJson(mk_request("m", false)),
         ).await.unwrap();
         // No panic, handler returns Ok — assertion is behavioral absence of effects.
     }
@@ -611,7 +613,7 @@ mod admin_emission_tests {
         let resp = chat_completions(
             State(state),
             HeaderMap::new(),
-            Json(mk_request("m", true)),
+            ApiJson(mk_request("m", true)),
         ).await.unwrap();
 
         // Drain the SSE body so done_stream runs to completion.

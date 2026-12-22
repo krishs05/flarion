@@ -671,15 +671,16 @@ pub(super) fn build_sampler(
         samplers.push(grammar_sampler);
     }
 
-    if let Some(penalty) = request.repeat_penalty
-        && (penalty - 1.0).abs() > f32::EPSILON
-    {
+    let repeat = request.repeat_penalty.unwrap_or(1.0);
+    let frequency = request.frequency_penalty.unwrap_or(0.0);
+    let presence = request.presence_penalty.unwrap_or(0.0);
+    if (repeat - 1.0).abs() > f32::EPSILON || frequency != 0.0 || presence != 0.0 {
         samplers.push(LlamaSampler::penalties(
             model.vocab().n_tokens(),
             64,
-            penalty,
-            0.0,
-            0.0,
+            repeat,
+            frequency,
+            presence,
         ));
     }
 
@@ -2602,6 +2603,7 @@ mod scripted_adapter_tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         }
     }
 

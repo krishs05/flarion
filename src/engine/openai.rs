@@ -29,6 +29,10 @@ struct OpenAIRequest<'a> {
     seed: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<&'a ResponseFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frequency_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence_penalty: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -118,6 +122,8 @@ impl OpenAICompatibleBackend {
             },
             seed: request.seed,
             response_format: request.response_format.as_ref(),
+            frequency_penalty: request.frequency_penalty,
+            presence_penalty: request.presence_penalty,
         }
     }
 
@@ -449,6 +455,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         let body = serde_json::to_value(backend.build_body(&req, false)).unwrap();
         assert_eq!(body["model"], "gpt-4o");
@@ -480,14 +487,16 @@ mod tests {
             stop: vec!["END".into()],
             seed: Some(42),
             response_format: Some(ResponseFormat::JsonObject),
-            top_k: None,
-            min_p: None,
-            repeat_penalty: None,
+            frequency_penalty: Some(0.5),
+            presence_penalty: Some(-0.25),
+            ..Default::default()
         };
         let body = serde_json::to_value(backend.build_body(&req, true)).unwrap();
         assert_eq!(body["stream"], true);
         assert_eq!(body["stop"][0], "END");
         assert_eq!(body["seed"], 42);
         assert_eq!(body["response_format"]["type"], "json_object");
+        assert_eq!(body["frequency_penalty"], 0.5);
+        assert_eq!(body["presence_penalty"], -0.25);
     }
 }

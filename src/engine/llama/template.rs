@@ -4,6 +4,8 @@
 //! template matcher covers templates that fail to compile or that reject a
 //! conversation, and plain-text formats cover models with neither.
 
+use std::borrow::Cow;
+
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::token::LlamaToken;
 use minijinja::value::{Kwargs, Value};
@@ -185,7 +187,7 @@ impl PromptFormatter {
         model: &LlamaModel,
         messages: &[ChatMessage],
     ) -> Result<Vec<LlamaToken>, EngineError> {
-        let prompt = self.format(model, messages)?;
+        let prompt = self.format(model, &local_roles(messages))?;
         let vocab = model.vocab();
         let mut tokens = vocab.tokenize(prompt.as_bytes(), false, true);
         if vocab.should_add_bos() {
@@ -198,6 +200,21 @@ impl PromptFormatter {
         }
         Ok(tokens)
     }
+}
+
+/// OpenAI renamed `system` to `developer`; model templates only know the old
+/// name.
+fn local_roles(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]> {
+    if !messages.iter().any(|m| m.role == "developer") {
+        return Cow::Borrowed(messages);
+    }
+    let mut messages = messages.to_vec();
+    for m in &mut messages {
+        if m.role == "developer" {
+            m.role = "system".into();
+        }
+    }
+    Cow::Owned(messages)
 }
 
 /// Jinja templates usually print the BOS themselves, the other paths do not.
@@ -288,6 +305,14 @@ mod tests {
         let mut none = vec![LlamaToken(5)];
         ensure_bos(&mut none, LlamaToken(-1));
         assert_eq!(none.len(), 1);
+    }
+
+    #[test]
+    fn developer_messages_become_system_messages() {
+        let m = msgs(&[("developer", "s"), ("user", "u")]);
+        let roles: Vec<_> = local_roles(&m).iter().map(|m| m.role.clone()).collect();
+        assert_eq!(roles, ["system", "user"]);
+        assert!(matches!(local_roles(&m[1..]), Cow::Borrowed(_)));
     }
 
     #[test]
