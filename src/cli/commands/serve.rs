@@ -276,7 +276,7 @@ async fn load_backend(
                 .path
                 .as_ref()
                 .expect("local backend path must be set — earlier validation ensures this");
-            let estimated_mb = crate::engine::scheduling::estimate_vram_mb(path, cfg.vram_mb)
+            let estimated_mb = crate::engine::scheduling::estimate_model_vram_mb(path, cfg)
                 .map_err(|e| anyhow::anyhow!("VRAM estimation failed for '{}': {e}", cfg.id))?;
             let backend = LlamaBackend::new(cfg, scheduler, estimated_mb, load_coordinator)?;
             if !cfg.lazy {

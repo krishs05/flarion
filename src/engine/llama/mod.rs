@@ -189,11 +189,13 @@ impl LlamaBackend {
         }
 
         loop {
-            let notify = {
+            // `notified_owned` is created under the state lock, so a load that
+            // finishes before the await below still wakes this waiter.
+            let loading = {
                 let mut guard = self.load_state.lock().await;
                 match &*guard {
                     LoadState::Loaded(_) => return Ok(()),
-                    LoadState::Loading(n) => n.clone(),
+                    LoadState::Loading(n) => n.clone().notified_owned(),
                     LoadState::Unloaded => {
                         let n = Arc::new(Notify::new());
                         *guard = LoadState::Loading(n.clone());
@@ -202,7 +204,7 @@ impl LlamaBackend {
                     }
                 }
             };
-            notify.notified().await;
+            loading.await;
         }
     }
 
@@ -310,12 +312,10 @@ impl LlamaBackend {
                     self.commit_placement(resolved).await;
                     return Ok(());
                 }
-                Err(SchedulerError::OverBudget { gpu_id, .. }) => {
-                    let needed_mb = per_device_costs
-                        .iter()
-                        .find(|(g, _)| *g == gpu_id)
-                        .map(|(_, c)| *c)
-                        .expect("gpu_id from error must be in per_device_costs");
+                Err(SchedulerError::OverBudget { gpu_id, inner }) => {
+                    // Free only what is missing, not the whole model's cost:
+                    // part of the budget may already be unused.
+                    let needed_mb = inner.shortfall_mb();
 
                     let Some(set) = self.scheduler.set(gpu_id) else {
                         return Err(EngineError::InferenceFailed(format!(
@@ -324,7 +324,7 @@ impl LlamaBackend {
                     };
                     let Some(victims) = set.pick_eviction_candidates(needed_mb) else {
                         return Err(EngineError::ModelUnavailable(format!(
-                            "VRAM budget exceeded on gpu {gpu_id}: no eviction candidates available"
+                            "VRAM budget exceeded on gpu {gpu_id}: {inner}; no idle, unpinned models can free the missing {needed_mb}MB"
                         )));
                     };
 
@@ -399,7 +399,9 @@ impl LlamaBackend {
                 return Err(EngineError::BackendDraining);
             }
 
-            let notify = {
+            // `notified_owned` is created under the state lock, so a load that
+            // finishes before the await below still wakes this waiter.
+            let loading = {
                 let mut guard = self.load_state.lock().await;
                 match &*guard {
                     LoadState::Loaded(loaded) => {
@@ -413,7 +415,7 @@ impl LlamaBackend {
                             tx,
                         ));
                     }
-                    LoadState::Loading(n) => n.clone(),
+                    LoadState::Loading(n) => n.clone().notified_owned(),
                     LoadState::Unloaded => {
                         let n = Arc::new(Notify::new());
                         *guard = LoadState::Loading(n.clone());
@@ -422,7 +424,7 @@ impl LlamaBackend {
                     }
                 }
             };
-            notify.notified().await;
+            loading.await;
         }
     }
 

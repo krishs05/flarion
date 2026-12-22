@@ -5,13 +5,16 @@
 //! is called inside `LlamaBackend::try_load_inner` atomically with the
 //! worker-spawn + llama.cpp load sequence.
 //!
-//! `estimate_vram_mb` produces a per-model footprint — either a user-provided
-//! override or `file_size * 1.2` when no override is given.
+//! `estimate_model_vram_mb` produces a per-model footprint from the GGUF header
+//! (offloaded weights + KV cache + compute buffers), or the user's override.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
+
+use crate::config::{KvCacheQuant, ModelConfig};
+use crate::engine::gguf::{GgufSummary, MemoryPlan, shard_paths};
 
 pub use llama_cpp_2::model::params::LlamaSplitMode;
 
@@ -270,6 +273,23 @@ pub enum SchedulerError {
     Poisoned { gpu_id: u32 },
 }
 
+impl ResidentError {
+    /// Memory that must be freed before the failed reservation can succeed.
+    pub fn shortfall_mb(&self) -> u64 {
+        match self {
+            ResidentError::OverBudget {
+                requested_mb,
+                current_mb,
+                budget_mb,
+                ..
+            } => current_mb
+                .saturating_add(*requested_mb)
+                .saturating_sub(*budget_mb),
+            ResidentError::Poisoned => 0,
+        }
+    }
+}
+
 /// Multi-device VRAM scheduler. Owns one `ResidentSet` per GPU.
 pub struct Scheduler {
     sets: Vec<Arc<ResidentSet>>,
@@ -377,22 +397,78 @@ pub enum EstimateError {
     },
 }
 
-/// Estimate a GGUF model's VRAM footprint in MB.
+/// Fixed allowance for the GPU runtime itself (CUDA context, allocator slack).
+const RUNTIME_OVERHEAD_MB: u64 = 256;
+const DEFAULT_UBATCH: u32 = 512;
+
+/// `(bytes, elements)` per ggml block of a KV cache type.
+fn kv_block(q: Option<KvCacheQuant>) -> (u64, u64) {
+    match q.unwrap_or(KvCacheQuant::F16) {
+        KvCacheQuant::F16 | KvCacheQuant::Bf16 => (2, 1),
+        KvCacheQuant::Q8_0 => (34, 32),
+        KvCacheQuant::Q5_1 => (24, 32),
+        KvCacheQuant::Q5_0 => (22, 32),
+        KvCacheQuant::Q4_1 => (20, 32),
+        KvCacheQuant::Q4_0 | KvCacheQuant::Iq4Nl => (18, 32),
+        KvCacheQuant::Q4K => (144, 256),
+        KvCacheQuant::Q5K => (176, 256),
+    }
+}
+
+/// Estimate how much VRAM `model` needs once loaded, in MB.
 ///
-/// If `override_mb` is `Some`, return it verbatim without touching the
-/// filesystem. Otherwise compute `file_size * 6 / 5` (i.e. 1.2×) and
-/// convert to MB.
+/// Honours `vram_mb` verbatim. Otherwise the GGUF header gives offloaded
+/// weights, the KV cache for `context_size` and its cache types, and compute
+/// buffers. Files whose header cannot be used fall back to `file size * 1.2`,
+/// which ignores the context, so a warning is logged.
+pub fn estimate_model_vram_mb(path: &Path, model: &ModelConfig) -> Result<u64, EstimateError> {
+    if let Some(n) = model.vram_mb {
+        return Ok(n);
+    }
+    let ubatch = model.ubatch_size.unwrap_or(DEFAULT_UBATCH).max(1);
+    let plan = MemoryPlan {
+        context_size: model.context_size,
+        gpu_layers: model.gpu_layers,
+        ubatch: model.batch_size.map_or(ubatch, |b| ubatch.min(b.max(1))),
+        kv_k: kv_block(model.kv_cache_type_k),
+        kv_v: kv_block(model.kv_cache_type_v),
+        cpu_moe: model.cpu_moe == Some(true),
+    };
+    let summary = GgufSummary::read(path);
+    if let Some(f) = summary.as_ref().ok().and_then(|g| g.footprint(&plan)) {
+        tracing::debug!(
+            model_id = %model.id,
+            weights_mb = f.weights >> 20,
+            kv_mb = f.kv >> 20,
+            compute_mb = f.compute >> 20,
+            "estimated VRAM from GGUF header"
+        );
+        return Ok(f.total().div_ceil(1 << 20) + RUNTIME_OVERHEAD_MB);
+    }
+    let fallback = estimate_vram_mb(path, None)?;
+    tracing::warn!(
+        model_id = %model.id,
+        reason = %summary.err().map_or("unknown attention shape".into(), |e| e.to_string()),
+        estimate_mb = fallback,
+        "cannot size this model from its header; the estimate ignores context_size. Set vram_mb to override"
+    );
+    Ok(fallback)
+}
+
+/// Size-only estimate: `override_mb` verbatim, else total file size * 1.2.
 pub fn estimate_vram_mb(path: &Path, override_mb: Option<u64>) -> Result<u64, EstimateError> {
     if let Some(n) = override_mb {
         return Ok(n);
     }
-    let metadata = std::fs::metadata(path).map_err(|source| EstimateError::StatFailed {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    let size_bytes = metadata.len();
-    let padded = size_bytes.saturating_mul(6) / 5;
-    Ok(padded / (1024 * 1024))
+    let mut size_bytes = 0u64;
+    for shard in shard_paths(path) {
+        let metadata = std::fs::metadata(&shard).map_err(|source| EstimateError::StatFailed {
+            path: shard.clone(),
+            source,
+        })?;
+        size_bytes = size_bytes.saturating_add(metadata.len());
+    }
+    Ok(size_bytes.saturating_mul(6) / 5 / (1024 * 1024))
 }
 
 #[cfg(test)]
@@ -647,6 +723,31 @@ mod tests {
             last_used_ms: Arc::new(AtomicU64::new(last_used_ms)),
             in_flight: Arc::new(AtomicU32::new(in_flight_val)),
         }
+    }
+
+    #[test]
+    fn shortfall_evicts_only_what_is_missing() {
+        // 10 GB budget, 9 GB used. A 4 GB model is 3 GB short: one 3 GB victim
+        // is enough. Asking for the full 4 GB used to evict a second model, or
+        // fail outright when the rest was pinned.
+        let set = ResidentSet::new(10_000);
+        let add = |id, cost_mb, used, pinned| {
+            set.try_reserve(ReservationRequest {
+                model_id: id,
+                cost_mb,
+                pinned,
+                last_used_ms: Arc::new(AtomicU64::new(used)),
+                in_flight: Arc::new(AtomicU32::new(0)),
+            })
+        };
+        add("old", 3000, 1, false).unwrap();
+        add("pinned", 6000, 2, true).unwrap();
+        let err = add("new", 4000, 3, false).unwrap_err();
+        assert_eq!(err.shortfall_mb(), 3000);
+        assert_eq!(
+            set.pick_eviction_candidates(err.shortfall_mb()).unwrap(),
+            vec!["old".to_string()]
+        );
     }
 
     #[test]

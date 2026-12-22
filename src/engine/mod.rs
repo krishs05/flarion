@@ -1,5 +1,6 @@
 pub mod anthropic;
 pub mod backend;
+pub mod gguf;
 #[cfg(feature = "hf_cuda")]
 pub mod hf;
 pub mod llama;

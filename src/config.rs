@@ -433,8 +433,9 @@ pub struct ModelConfig {
     #[serde(default)]
     pub lazy: bool,
 
-    /// Override estimated VRAM in MB (default: file size × 1.2). Only when
-    /// `vram_budget_mb` is set; local backends only.
+    /// Override estimated VRAM in MB (default: computed from the GGUF header:
+    /// offloaded weights, KV cache for `context_size`, compute buffers). Only
+    /// when `vram_budget_mb` is set; local backends only.
     #[serde(default)]
     pub vram_mb: Option<u64>,
 
@@ -1028,7 +1029,7 @@ impl FlarionConfig {
                 .path
                 .as_ref()
                 .expect("local backend path must be set — earlier validation ensures this");
-            let est = crate::engine::scheduling::estimate_vram_mb(path, m.vram_mb)
+            let est = crate::engine::scheduling::estimate_model_vram_mb(path, m)
                 .map_err(|e| match e {
                     crate::engine::scheduling::EstimateError::StatFailed { path, source } => {
                         ConfigError::VramEstimateFailed {
@@ -1079,7 +1080,7 @@ impl FlarionConfig {
                 .path
                 .as_ref()
                 .expect("local backend path must be set — earlier validation ensures this");
-            let est = crate::engine::scheduling::estimate_vram_mb(path, m.vram_mb)
+            let est = crate::engine::scheduling::estimate_model_vram_mb(path, m)
                 .map_err(|e| match e {
                     crate::engine::scheduling::EstimateError::StatFailed { path, source } => {
                         ConfigError::VramEstimateFailed {
