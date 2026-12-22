@@ -91,6 +91,10 @@ pub async fn run(args: super::ChatArgs) -> anyhow::Result<()> {
             max_tokens: args.max_tokens,
             stop: vec![],
             seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         };
 
         let collected = send_and_stream(&client, req).await;

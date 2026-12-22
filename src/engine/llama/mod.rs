@@ -677,6 +677,12 @@ mod tests {
             gpu_layers: 0,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: None,
             base_url: None,
@@ -708,6 +714,10 @@ mod tests {
             max_tokens: 16,
             stop: Vec::new(),
             seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         }
     }
 

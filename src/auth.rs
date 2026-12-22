@@ -39,7 +39,7 @@ pub async fn auth_middleware(
 
     let presented_key = header_value
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_string);
+        .map(str::as_bytes);
 
     // Walk every configured key without short-circuiting: `ct_eq` is
     // per-comparison constant-time, and folding the Choice values with OR
@@ -49,7 +49,7 @@ pub async fn auth_middleware(
         Some(presented) => {
             let mut matched = subtle::Choice::from(0u8);
             for k in state.api_keys.iter() {
-                matched |= k.as_bytes().ct_eq(presented.as_bytes());
+                matched |= k.as_bytes().ct_eq(presented);
             }
             bool::from(matched)
         }

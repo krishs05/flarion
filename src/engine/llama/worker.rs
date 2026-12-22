@@ -108,7 +108,6 @@ fn handle_chat<M: ModelAdapter>(
 ) -> Result<ChatCompletionResponse, EngineError> {
     let id = completion_id();
     let created = unix_timestamp();
-    let model_id = request.model.clone();
 
     // Non-streaming: adapter accumulates text internally, callback is a no-op.
     let result = adapter.generate(&request, config, &mut |_event: GenerationEvent<'_>| {
@@ -119,7 +118,7 @@ fn handle_chat<M: ModelAdapter>(
         id,
         object: "chat.completion".into(),
         created,
-        model: model_id,
+        model: request.model,
         choices: vec![ChatCompletionChoice {
             index: 0,
             message: ChatMessage {
@@ -139,12 +138,12 @@ fn handle_chat<M: ModelAdapter>(
 fn handle_chat_stream<M: ModelAdapter>(
     adapter: &mut M,
     config: &ModelConfig,
-    request: ChatCompletionRequest,
+    mut request: ChatCompletionRequest,
     chunks: &tokio::sync::mpsc::Sender<ChatCompletionChunk>,
 ) -> Result<(), EngineError> {
     let id = completion_id();
     let created = unix_timestamp();
-    let model_id = request.model.clone();
+    let model_id = std::mem::take(&mut request.model);
 
     // Opening chunk announces the assistant role, matching OpenAI's contract.
     let role_chunk = ChatCompletionChunk {
@@ -202,11 +201,7 @@ fn handle_chat_stream<M: ModelAdapter>(
             }
         }
 
-        if chunks.is_closed() {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
+        ControlFlow::Continue(())
     })?;
 
     // Emit a final chunk carrying finish_reason only when we actually
@@ -259,6 +254,12 @@ mod tests {
             gpu_layers: 0,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: None,
             base_url: None,
@@ -367,6 +368,10 @@ mod tests {
             max_tokens: 16,
             stop: Vec::new(),
             seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         };
         cmd_tx
             .send(WorkerCommand::Chat {
@@ -420,6 +425,10 @@ mod tests {
             max_tokens: 16,
             stop: Vec::new(),
             seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         };
         cmd_tx
             .send(WorkerCommand::ChatStream {
@@ -488,6 +497,10 @@ mod tests {
             max_tokens: 16,
             stop: Vec::new(),
             seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         };
         cmd_tx
             .send(WorkerCommand::ChatStream {
@@ -553,6 +566,10 @@ mod tests {
             max_tokens: 16,
             stop: Vec::new(),
             seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         };
 
         let (tx1, rx1) = oneshot::channel();
@@ -621,6 +638,10 @@ mod tests {
             max_tokens: 16,
             stop: Vec::new(),
             seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         };
         cmd_tx
             .send(WorkerCommand::Chat {

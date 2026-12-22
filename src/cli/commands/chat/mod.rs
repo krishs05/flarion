@@ -105,6 +105,10 @@ pub async fn run(args: ChatArgs) -> anyhow::Result<()> {
         max_tokens: args.max_tokens,
         stop: vec![],
         seed: None,
+        response_format: None,
+        top_k: None,
+        min_p: None,
+        repeat_penalty: None,
     };
 
     if use_streaming {

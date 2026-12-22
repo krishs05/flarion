@@ -110,6 +110,10 @@ impl InferenceBackend for RoutedBackend {
                         max_tokens: 0,
                         stop: Vec::new(),
                         seed: None,
+                        response_format: None,
+                        top_k: None,
+                        min_p: None,
+                        repeat_penalty: None,
                     },
                 )
             } else {
@@ -378,6 +382,10 @@ mod tests {
             max_tokens: 16,
             stop: Vec::new(),
             seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         }
     }
 

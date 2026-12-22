@@ -102,6 +102,12 @@ mod tests {
             gpu_layers: 99,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: None,
             base_url: None,
@@ -157,6 +163,10 @@ mod tests {
             stream: false,
             stop: Vec::new(),
             seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         };
         let err = backend.chat_completion(req).await.unwrap_err();
         assert!(matches!(err, crate::error::EngineError::NotImplemented(_)));

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -5,8 +6,9 @@ use std::sync::Mutex;
 
 use tracing::{debug, info, warn};
 
+use llama_cpp_2::LlamaStateSeqFlags;
 use llama_cpp_2::context::LlamaContext;
-use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
 use llama_cpp_2::llama_backend::LlamaBackend as LlamaCppBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
@@ -15,12 +17,123 @@ use llama_cpp_2::openai::OpenAIChatTemplateParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
-use crate::api::types::{ChatCompletionRequest, ChatMessage};
-use crate::config::ModelConfig;
+use crate::api::types::{ChatCompletionRequest, ChatMessage, ResponseFormat};
+use crate::config::{KvCacheQuant, ModelConfig};
 use crate::error::EngineError;
 
 const DEFAULT_BATCH_SIZE: usize = 2048;
 const DEFAULT_UBATCH_SIZE: u32 = 512;
+const DEFAULT_PREFIX_CACHE_SLOTS: usize = 4;
+/// Minimum active sequence length worth snapshotting into the in-RAM LRU cache.
+const MIN_SNAPSHOT_TOKENS: usize = 32;
+/// Safety cap on a single KV snapshot buffer (256 MiB) to avoid unbounded RAM use.
+const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+/// Initial buffer size passed to `token_to_piece_bytes` (avoids retries for 9..=32B tokens).
+const PIECE_BYTES_INIT: usize = 32;
+
+pub(super) fn kv_cache_quant_to_llama(q: KvCacheQuant) -> KvCacheType {
+    match q {
+        KvCacheQuant::F16 => KvCacheType::F16,
+        KvCacheQuant::Bf16 => KvCacheType::BF16,
+        KvCacheQuant::Q8_0 => KvCacheType::Q8_0,
+        KvCacheQuant::Q5_1 => KvCacheType::Q5_1,
+        KvCacheQuant::Q5_0 => KvCacheType::Q5_0,
+        KvCacheQuant::Q4_1 => KvCacheType::Q4_1,
+        KvCacheQuant::Q4_0 => KvCacheType::Q4_0,
+    }
+}
+
+/// Cached in-RAM KV snapshot for a single token sequence.
+pub(super) struct PrefixSnapshot {
+    pub(super) tokens: Vec<LlamaToken>,
+    pub(super) data: Vec<u8>,
+}
+
+/// Bounded LRU of in-RAM KV sequence snapshots so alternating multi-turn or
+/// shared-system-prompt clients don't constantly evict each other from `seq 0`.
+/// Front = least-recently-used, back = most-recently-used.
+pub(super) struct PrefixCache {
+    max_slots: usize,
+    entries: VecDeque<PrefixSnapshot>,
+}
+
+impl PrefixCache {
+    pub(super) fn new(max_slots: usize) -> Self {
+        Self {
+            max_slots,
+            entries: VecDeque::with_capacity(max_slots),
+        }
+    }
+
+    pub(super) fn max_slots(&self) -> usize {
+        self.max_slots
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Find the snapshot index with the longest reusable prefix strictly greater
+    /// than `min_prefix_exclusive`.
+    pub(super) fn find_best_match(
+        &self,
+        prompt: &[LlamaToken],
+        min_prefix_exclusive: usize,
+    ) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let prefix = reusable_prefix_len(&entry.tokens, prompt);
+            if prefix > min_prefix_exclusive && best.is_none_or(|(_, b)| prefix > b) {
+                best = Some((idx, prefix));
+            }
+        }
+        best
+    }
+
+    pub(super) fn take(&mut self, idx: usize) -> Option<PrefixSnapshot> {
+        self.entries.remove(idx)
+    }
+
+    /// Insert (or replace if an existing entry has the exact same tokens or is a
+    /// strict prefix of the new snapshot). Returns `true` if an older LRU entry
+    /// was evicted to stay within `max_slots`.
+    pub(super) fn insert(&mut self, snapshot: PrefixSnapshot) -> bool {
+        if self.max_slots == 0 || snapshot.tokens.len() < MIN_SNAPSHOT_TOKENS {
+            return false;
+        }
+        // Drop any existing entry identical to or strictly shorter than a shared prefix
+        // that this snapshot supersedes cleanly.
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.tokens == snapshot.tokens)
+        {
+            self.entries.remove(pos);
+        }
+        let mut evicted = false;
+        if self.entries.len() >= self.max_slots {
+            self.entries.pop_front();
+            evicted = true;
+        }
+        self.entries.push_back(snapshot);
+        evicted
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Remembers which chat-template rendering path succeeded so subsequent requests
+/// never retry a failing legacy API, log warnings, or re-probe fallbacks.
+pub(super) enum TemplateMode {
+    Unknown(LlamaChatTemplate),
+    Legacy(LlamaChatTemplate),
+    OaiCompat(LlamaChatTemplate),
+    GemmaFallback,
+    ChatMl,
+}
 
 /// Compute `(n_threads, n_threads_batch)`. When explicitly configured, use the
 /// configured value for both. Otherwise cap single-token decode threads at 8 to
@@ -58,6 +171,7 @@ pub(super) fn reusable_prefix_len(cached: &[LlamaToken], prompt: &[LlamaToken]) 
 }
 
 /// Compute `(start, end)` chunk ranges covering `len` tokens with max chunk size `chunk_size`.
+#[cfg(test)]
 pub(super) fn chunk_ranges(len: usize, chunk_size: usize) -> Vec<(usize, usize)> {
     if len == 0 {
         return Vec::new();
@@ -73,25 +187,45 @@ pub(super) fn chunk_ranges(len: usize, chunk_size: usize) -> Vec<(usize, usize)>
     ranges
 }
 
-/// Format chat messages into a prompt using the cached chat template when
-/// available, falling back through OAI-compat Jinja and a hand-rolled ChatML
-/// template for models whose embedded template the legacy engine can't handle.
+/// Format chat messages into a prompt using the cached `TemplateMode`.
+/// On the first request (`Unknown`), probes legacy → OAI-compat Jinja → Gemma
+/// turn fallback and updates `mode` so future calls go straight to the winner.
 pub(super) fn format_prompt(
     model: &LlamaModel,
-    cached_template: Option<&LlamaChatTemplate>,
+    mode: &mut TemplateMode,
     messages: &[ChatMessage],
 ) -> Result<String, EngineError> {
-    if let Some(template) = cached_template {
-        match apply_model_template(model, template, messages) {
-            Ok(s) => Ok(s),
-            Err(e) => {
-                warn!(error = %e, "legacy chat template failed, trying Jinja OAI-compat path");
-                try_oaicompat_or_fallback(model, template, messages)
+    match mode {
+        TemplateMode::Legacy(template) => apply_model_template(model, template, messages),
+        TemplateMode::OaiCompat(template) => apply_oaicompat_template(model, template, messages),
+        TemplateMode::GemmaFallback => Ok(format_gemma_turn_fallback(messages)),
+        TemplateMode::ChatMl => Ok(format_chatml_fallback(messages)),
+        TemplateMode::Unknown(_) => {
+            let prev = std::mem::replace(mode, TemplateMode::ChatMl);
+            let TemplateMode::Unknown(template) = prev else {
+                unreachable!()
+            };
+            match apply_model_template(model, &template, messages) {
+                Ok(s) => {
+                    *mode = TemplateMode::Legacy(template);
+                    Ok(s)
+                }
+                Err(e) => {
+                    warn!(error = %e, "legacy chat template failed, switching to Jinja OAI-compat path");
+                    match apply_oaicompat_template(model, &template, messages) {
+                        Ok(s) => {
+                            *mode = TemplateMode::OaiCompat(template);
+                            Ok(s)
+                        }
+                        Err(e2) => {
+                            warn!(error = %e2, "OAI-compat chat template failed, switching to Gemma-style fallback");
+                            *mode = TemplateMode::GemmaFallback;
+                            Ok(format_gemma_turn_fallback(messages))
+                        }
+                    }
+                }
             }
         }
-    } else {
-        debug!("model has no chat template, using ChatML fallback");
-        Ok(format_chatml_fallback(messages))
     }
 }
 
@@ -100,20 +234,20 @@ fn apply_model_template(
     template: &LlamaChatTemplate,
     messages: &[ChatMessage],
 ) -> Result<String, EngineError> {
-    let chat_messages: Vec<LlamaChatMessage> = messages
-        .iter()
-        .map(|m| {
+    let mut chat_messages = Vec::with_capacity(messages.len());
+    for m in messages {
+        chat_messages.push(
             LlamaChatMessage::new(m.role.clone(), m.content.clone())
-                .map_err(|e| EngineError::InferenceFailed(format!("chat message error: {e}")))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+                .map_err(|e| EngineError::InferenceFailed(format!("chat message error: {e}")))?,
+        );
+    }
 
     model
         .apply_chat_template(template, &chat_messages, true)
         .map_err(|e| EngineError::InferenceFailed(format!("failed to apply chat template: {e}")))
 }
 
-fn try_oaicompat_or_fallback(
+fn apply_oaicompat_template(
     model: &LlamaModel,
     template: &LlamaChatTemplate,
     messages: &[ChatMessage],
@@ -137,17 +271,15 @@ fn try_oaicompat_or_fallback(
         add_eos: false,
         parse_tool_calls: false,
     };
-    match model.apply_chat_template_oaicompat(template, &params) {
-        Ok(result) => Ok(result.prompt),
-        Err(e) => {
-            warn!(error = %e, "OAI-compat chat template failed, using Gemma-style turn fallback");
-            Ok(format_gemma_turn_fallback(messages))
-        }
-    }
+    model
+        .apply_chat_template_oaicompat(template, &params)
+        .map(|r| r.prompt)
+        .map_err(|e| EngineError::InferenceFailed(format!("OAI-compat chat template failed: {e}")))
 }
 
 fn format_gemma_turn_fallback(messages: &[ChatMessage]) -> String {
-    let mut prompt = String::new();
+    let est: usize = messages.iter().map(|m| m.content.len() + 36).sum::<usize>() + 24;
+    let mut prompt = String::with_capacity(est);
     for msg in messages {
         let role = match msg.role.as_str() {
             "user" => "user",
@@ -166,35 +298,96 @@ fn format_gemma_turn_fallback(messages: &[ChatMessage]) -> String {
 }
 
 fn format_chatml_fallback(messages: &[ChatMessage]) -> String {
-    let mut prompt = String::new();
+    let est: usize = messages
+        .iter()
+        .map(|m| m.role.len() + m.content.len() + 28)
+        .sum::<usize>()
+        + 24;
+    let mut prompt = String::with_capacity(est);
     for msg in messages {
-        prompt.push_str(&format!(
-            "<|im_start|>{}\n{}<|im_end|>\n",
-            msg.role, msg.content
-        ));
+        prompt.push_str("<|im_start|>");
+        prompt.push_str(&msg.role);
+        prompt.push('\n');
+        prompt.push_str(&msg.content);
+        prompt.push_str("<|im_end|>\n");
     }
     prompt.push_str("<|im_start|>assistant\n");
     prompt
 }
 
+pub(super) fn resolve_grammar_gbnf(
+    response_format: Option<&ResponseFormat>,
+) -> Result<Option<String>, EngineError> {
+    match response_format {
+        None | Some(ResponseFormat::Text) => Ok(None),
+        Some(ResponseFormat::JsonObject) => {
+            let gbnf = llama_cpp_2::json_schema_to_grammar(r#"{"type":"object"}"#).map_err(|e| {
+                EngineError::InferenceFailed(format!("failed to compile json_object grammar: {e}"))
+            })?;
+            Ok(Some(gbnf))
+        }
+        Some(ResponseFormat::JsonSchema { json_schema }) => {
+            let schema_json = serde_json::to_string(&json_schema.schema).map_err(|e| {
+                EngineError::InferenceFailed(format!("failed to serialize json_schema: {e}"))
+            })?;
+            let gbnf = llama_cpp_2::json_schema_to_grammar(&schema_json).map_err(|e| {
+                EngineError::InferenceFailed(format!(
+                    "failed to compile json_schema '{}' grammar: {e}",
+                    json_schema.name
+                ))
+            })?;
+            Ok(Some(gbnf))
+        }
+    }
+}
+
 pub(super) fn build_sampler(
+    model: &LlamaModel,
     request: &ChatCompletionRequest,
     config_seed: Option<u32>,
-) -> LlamaSampler {
+) -> Result<LlamaSampler, EngineError> {
+    let mut samplers: Vec<LlamaSampler> = Vec::with_capacity(6);
+
+    if let Some(gbnf) = resolve_grammar_gbnf(request.response_format.as_ref())? {
+        let grammar_sampler = LlamaSampler::grammar(model, &gbnf, "root").map_err(|e| {
+            EngineError::InferenceFailed(format!("failed to initialize grammar sampler: {e}"))
+        })?;
+        samplers.push(grammar_sampler);
+    }
+
+    if let Some(penalty) = request.repeat_penalty
+        && (penalty - 1.0).abs() > f32::EPSILON
+    {
+        samplers.push(LlamaSampler::penalties(64, penalty, 0.0, 0.0));
+    }
+
     if request.temperature <= 0.0 {
-        return LlamaSampler::greedy();
+        if samplers.is_empty() {
+            return Ok(LlamaSampler::greedy());
+        }
+        samplers.push(LlamaSampler::greedy());
+        return Ok(LlamaSampler::chain(samplers, true));
+    }
+
+    if let Some(top_k) = request.top_k
+        && top_k > 0
+    {
+        samplers.push(LlamaSampler::top_k(top_k));
+    }
+
+    samplers.push(LlamaSampler::top_p(request.top_p, 1));
+
+    if let Some(min_p) = request.min_p
+        && min_p > 0.0
+    {
+        samplers.push(LlamaSampler::min_p(min_p, 1));
     }
 
     let seed = request.seed.or(config_seed).unwrap_or(0);
+    samplers.push(LlamaSampler::temp(request.temperature));
+    samplers.push(LlamaSampler::dist(seed));
 
-    LlamaSampler::chain(
-        [
-            LlamaSampler::top_p(request.top_p, 1),
-            LlamaSampler::temp(request.temperature),
-            LlamaSampler::dist(seed),
-        ],
-        true,
-    )
+    Ok(LlamaSampler::chain(samplers, true))
 }
 
 pub(super) fn completion_id() -> String {
@@ -296,11 +489,16 @@ struct LlamaState {
     ctx: LlamaContext<'static>,
     /// Exact token sequence currently stored in sequence 0 of `ctx`'s KV cache.
     cached_tokens: Vec<LlamaToken>,
-    /// Cached chat template (avoids GGUF metadata lookup on every request).
-    cached_template: Option<LlamaChatTemplate>,
+    /// In-RAM LRU of evicted sequence snapshots to preserve shared prefixes
+    /// across interleaved requests.
+    prefix_cache: PrefixCache,
+    /// Cached chat-template rendering mode (avoids re-probing/warning per request).
+    template_mode: TemplateMode,
     /// Reusable batch buffer bounded to `batch_capacity`.
     batch: LlamaBatch<'static>,
     batch_capacity: usize,
+    /// Reusable UTF-8 piece decode buffer.
+    piece_buf: String,
     model: Box<LlamaModel>,
 }
 
@@ -308,6 +506,44 @@ impl LlamaState {
     fn reset_kv_cache(&mut self) {
         self.ctx.clear_kv_cache();
         self.cached_tokens.clear();
+    }
+
+    fn snapshot_active_seq(&self) -> Option<PrefixSnapshot> {
+        if self.prefix_cache.max_slots() == 0 || self.cached_tokens.len() < MIN_SNAPSHOT_TOKENS {
+            return None;
+        }
+        let flags = LlamaStateSeqFlags::empty();
+        let size = self.ctx.state_seq_get_size_ext(0, flags);
+        if size == 0 || size > MAX_SNAPSHOT_BYTES {
+            return None;
+        }
+        let mut data = vec![0u8; size];
+        // SAFETY: `data` has exact capacity `size` returned by `state_seq_get_size_ext`
+        // with no intervening KV mutations on `self.ctx`.
+        let written = unsafe { self.ctx.state_seq_get_data_ext(data.as_mut_ptr(), 0, flags) };
+        if written == 0 || written > size {
+            return None;
+        }
+        data.truncate(written);
+        Some(PrefixSnapshot {
+            tokens: self.cached_tokens.clone(),
+            data,
+        })
+    }
+
+    fn restore_snapshot(&mut self, snap: PrefixSnapshot) -> bool {
+        let flags = LlamaStateSeqFlags::empty();
+        self.ctx.clear_kv_cache();
+        // SAFETY: `snap.data` was produced by `state_seq_get_data_ext` for this
+        // same model and context configuration.
+        let ok = unsafe { self.ctx.state_seq_set_data_ext(&snap.data, 0, flags) };
+        if ok {
+            self.cached_tokens = snap.tokens;
+            true
+        } else {
+            self.reset_kv_cache();
+            false
+        }
     }
 }
 
@@ -342,6 +578,12 @@ impl ModelAdapter for LlamaAdapter {
             .with_n_gpu_layers(config.gpu_layers)
             .with_main_gpu(main_gpu as i32)
             .with_split_mode(split_mode);
+        if let Some(use_mmap) = config.use_mmap {
+            params = params.with_use_mmap(use_mmap);
+        }
+        if let Some(use_mlock) = config.use_mlock {
+            params = params.with_use_mlock(use_mlock);
+        }
         if !devices.is_empty() {
             params = params.with_devices(devices).map_err(|e| {
                 EngineError::ModelLoadFailed(format!(
@@ -363,16 +605,28 @@ impl ModelAdapter for LlamaAdapter {
         let n_batch = u32::try_from(batch_capacity).map_err(|_| {
             EngineError::ModelLoadFailed("n_batch does not fit in u32".into())
         })?;
-        let n_ubatch = n_batch.min(DEFAULT_UBATCH_SIZE);
+        let n_ubatch = config
+            .ubatch_size
+            .map_or(DEFAULT_UBATCH_SIZE, |u| u.max(1))
+            .min(n_batch);
         let (n_threads, n_threads_batch) = default_thread_counts(config.threads);
+        let prefix_cache_slots = config
+            .prefix_cache_slots
+            .unwrap_or(DEFAULT_PREFIX_CACHE_SLOTS);
 
-        let ctx_params = LlamaContextParams::default()
+        let mut ctx_params = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(config.context_size))
             .with_n_batch(n_batch)
             .with_n_ubatch(n_ubatch)
             .with_n_threads(n_threads)
             .with_n_threads_batch(n_threads_batch)
             .with_no_perf(true);
+        if let Some(qk) = config.kv_cache_type_k {
+            ctx_params = ctx_params.with_type_k(kv_cache_quant_to_llama(qk));
+        }
+        if let Some(qv) = config.kv_cache_type_v {
+            ctx_params = ctx_params.with_type_v(kv_cache_quant_to_llama(qv));
+        }
 
         // SAFETY: `model` is heap-allocated in a `Box` whose address never moves
         // for the lifetime of `LlamaState`. `LlamaState` never replaces or takes
@@ -383,7 +637,11 @@ impl ModelAdapter for LlamaAdapter {
             .new_context(backend, ctx_params)
             .map_err(|e| EngineError::ModelLoadFailed(format!("context creation failed: {e}")))?;
 
-        let cached_template = model.chat_template(None).ok();
+        let template_mode = match model.chat_template(None) {
+            Ok(t) => TemplateMode::Unknown(t),
+            Err(_) => TemplateMode::ChatMl,
+        };
+        let has_chat_template = !matches!(template_mode, TemplateMode::ChatMl);
         let batch = LlamaBatch::new(batch_capacity, 1);
 
         info!(
@@ -394,16 +652,21 @@ impl ModelAdapter for LlamaAdapter {
             n_ubatch,
             n_threads,
             n_threads_batch,
-            has_chat_template = cached_template.is_some(),
+            kv_cache_type_k = ?config.kv_cache_type_k,
+            kv_cache_type_v = ?config.kv_cache_type_v,
+            prefix_cache_slots,
+            has_chat_template,
             "model loaded successfully"
         );
 
         self.state = Some(LlamaState {
             ctx,
             cached_tokens: Vec::new(),
-            cached_template,
+            prefix_cache: PrefixCache::new(prefix_cache_slots),
+            template_mode,
             batch,
             batch_capacity,
+            piece_buf: String::with_capacity(PIECE_BYTES_INIT),
             model,
         });
         Ok(())
@@ -420,18 +683,16 @@ impl ModelAdapter for LlamaAdapter {
             .as_mut()
             .ok_or_else(|| EngineError::InferenceFailed("model not loaded".into()))?;
 
-        let prompt = format_prompt(
-            &state.model,
-            state.cached_template.as_ref(),
-            &request.messages,
-        )?;
+        let prompt = format_prompt(&state.model, &mut state.template_mode, &request.messages)?;
         let tokens = state
             .model
             .str_to_token(&prompt, AddBos::Never)
             .map_err(|e| EngineError::InferenceFailed(format!("tokenization failed: {e}")))?;
 
         if tokens.is_empty() {
-            return Err(EngineError::InferenceFailed("prompt tokenized to empty sequence".into()));
+            return Err(EngineError::InferenceFailed(
+                "prompt tokenized to empty sequence".into(),
+            ));
         }
 
         let prompt_len = tokens.len();
@@ -444,8 +705,36 @@ impl ModelAdapter for LlamaAdapter {
             });
         }
 
-        // Reuse the longest matching prefix from the persistent KV cache.
-        let mut prefix_len = reusable_prefix_len(&state.cached_tokens, &tokens);
+        // 1. Check active seq 0 prefix match AND any saved LRU snapshots.
+        let active_prefix = reusable_prefix_len(&state.cached_tokens, &tokens);
+        let mut prefix_len = active_prefix;
+        let mut evicted = false;
+        let mut restored_from_lru = false;
+
+        if let Some((slot_idx, snap_prefix)) =
+            state.prefix_cache.find_best_match(&tokens, active_prefix)
+            && let Some(best_snap) = state.prefix_cache.take(slot_idx)
+        {
+            // Save the outgoing active sequence before overwriting seq 0.
+            if let Some(outgoing) = state.snapshot_active_seq() {
+                evicted |= state.prefix_cache.insert(outgoing);
+            }
+            if state.restore_snapshot(best_snap) {
+                prefix_len = snap_prefix;
+                restored_from_lru = true;
+            } else {
+                prefix_len = 0;
+            }
+        } else if active_prefix < state.cached_tokens.len()
+            && state.cached_tokens.len().saturating_sub(active_prefix) >= 16
+        {
+            // Snapshot the outgoing active prefix before truncating/clearing it
+            // so a subsequent interleaved request can restore it cheaply.
+            if let Some(outgoing) = state.snapshot_active_seq() {
+                evicted |= state.prefix_cache.insert(outgoing);
+            }
+        }
+
         if prefix_len == 0 {
             if !state.cached_tokens.is_empty() {
                 state.reset_kv_cache();
@@ -466,20 +755,23 @@ impl ModelAdapter for LlamaAdapter {
             }
         }
 
+        let prefill_tokens = prompt_len - prefix_len;
+        crate::metrics::record_kv_cache_lookup(&config.id, prefix_len, prefill_tokens, evicted);
         debug!(
             model_id = %config.id,
             prompt_tokens = prompt_len,
             cache_hit_tokens = prefix_len,
-            prefill_tokens = prompt_len - prefix_len,
+            prefill_tokens,
+            restored_from_lru,
             "prompt KV cache lookup"
         );
 
         let suffix = &tokens[prefix_len..];
-        let chunks = chunk_ranges(suffix.len(), state.batch_capacity);
-        let last_chunk_idx = chunks.len().saturating_sub(1);
-        for (chunk_idx, (start, end)) in chunks.into_iter().enumerate() {
+        let step = state.batch_capacity.max(1);
+        for start in (0..suffix.len()).step_by(step) {
+            let end = (start + step).min(suffix.len());
             let chunk = &suffix[start..end];
-            let is_last_chunk = chunk_idx == last_chunk_idx;
+            let is_last_chunk = end == suffix.len();
             let last_tok_idx = chunk.len() - 1;
 
             state.batch.clear();
@@ -490,6 +782,7 @@ impl ModelAdapter for LlamaAdapter {
                     .add(tok, (prefix_len + start + i) as i32, &[0], want_logits)
                 {
                     state.reset_kv_cache();
+                    state.prefix_cache.clear();
                     return Err(EngineError::InferenceFailed(format!(
                         "failed to add prompt token to batch: {e}"
                     )));
@@ -498,38 +791,56 @@ impl ModelAdapter for LlamaAdapter {
 
             if let Err(e) = state.ctx.decode(&mut state.batch) {
                 state.reset_kv_cache();
+                state.prefix_cache.clear();
                 return Err(EngineError::InferenceFailed(format!(
                     "prompt decode failed: {e}"
                 )));
             }
         }
 
+        let max_tokens = request.max_tokens as usize;
+        // Pre-reserve cached_tokens for both the newly prefilled suffix and expected decode steps.
+        state
+            .cached_tokens
+            .reserve(suffix.len() + max_tokens.min(context_size.saturating_sub(prompt_len)));
         // Sync cached token history with the exact tokens now resident in seq 0.
         state.cached_tokens.extend_from_slice(suffix);
 
-        let mut sampler = build_sampler(request, config.seed);
+        let mut sampler = build_sampler(&state.model, request, config.seed)?;
 
-        let max_tokens = request.max_tokens as usize;
         let mut generated_text = String::new();
         let mut completion_tokens: u32 = 0;
         let mut finish_reason = FinishReason::Length;
         let mut canceled = false;
         let mut decoder = encoding_rs::UTF_8.new_decoder();
 
-        for _ in 0..max_tokens {
+        for iter in 0..max_tokens {
+            // Note: `LlamaSampler::sample` already calls `llama_sampler_accept` internally;
+            // calling `sampler.accept(token)` again would double-advance stateful samplers
+            // (grammar / penalties).
             let token = sampler.sample(&state.ctx, -1);
-            sampler.accept(token);
 
             if state.model.is_eog_token(token) {
                 finish_reason = FinishReason::Stop;
                 break;
             }
 
-            match state.model.token_to_piece(token, &mut decoder, false, None) {
-                Ok(piece) => {
-                    generated_text.push_str(&piece);
+            match state
+                .model
+                .token_to_piece_bytes(token, PIECE_BYTES_INIT, false, None)
+            {
+                Ok(bytes) => {
+                    state.piece_buf.clear();
+                    state.piece_buf.reserve(bytes.len());
+                    let (_res, _read, _had_errors) =
+                        decoder.decode_to_string(&bytes, &mut state.piece_buf, false);
+                    let piece = state.piece_buf.as_str();
+                    generated_text.push_str(piece);
 
-                    if let Some(stop_seq) = check_stop_sequences(&generated_text, &request.stop) {
+                    if !request.stop.is_empty()
+                        && let Some(stop_seq) =
+                            check_stop_sequences(&generated_text, &request.stop)
+                    {
                         generated_text.truncate(generated_text.len() - stop_seq.len());
                         finish_reason = FinishReason::Stop;
                         completion_tokens += 1;
@@ -539,7 +850,7 @@ impl ModelAdapter for LlamaAdapter {
                     completion_tokens += 1;
 
                     if matches!(
-                        on_event(GenerationEvent::Token { text: &piece }),
+                        on_event(GenerationEvent::Token { text: piece }),
                         ControlFlow::Break(())
                     ) {
                         canceled = true;
@@ -550,6 +861,11 @@ impl ModelAdapter for LlamaAdapter {
                     tracing::warn!(error = %e, "failed to decode token, skipping");
                     completion_tokens += 1;
                 }
+            }
+
+            // Skip a wasted forward pass on the very last token of a max_tokens-capped run.
+            if iter + 1 >= max_tokens {
+                break;
             }
 
             let pos = state.cached_tokens.len();
@@ -722,6 +1038,10 @@ mod scripted_adapter_tests {
             max_tokens: 16,
             stop: Vec::new(),
             seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         }
     }
 
@@ -734,6 +1054,12 @@ mod scripted_adapter_tests {
             gpu_layers: 99,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: None,
             base_url: None,
@@ -870,5 +1196,94 @@ mod perf_helper_tests {
         assert_eq!(chunk_ranges(8, 4), vec![(0, 4), (4, 8)]);
         assert_eq!(chunk_ranges(9, 4), vec![(0, 4), (4, 8), (8, 9)]);
         assert_eq!(chunk_ranges(3, 0), vec![(0, 1), (1, 2), (2, 3)]);
+    }
+
+    fn snap(start: i32, len: usize) -> PrefixSnapshot {
+        PrefixSnapshot {
+            tokens: (start..start + len as i32).map(LlamaToken).collect(),
+            data: vec![0u8; 4],
+        }
+    }
+
+    #[test]
+    fn prefix_cache_respects_min_tokens_and_max_slots() {
+        let mut cache = PrefixCache::new(2);
+        // Below MIN_SNAPSHOT_TOKENS (32) -> ignored.
+        assert!(!cache.insert(snap(0, 10)));
+        assert_eq!(cache.len(), 0);
+
+        assert!(!cache.insert(snap(0, 40)));
+        assert!(!cache.insert(snap(100, 40)));
+        assert_eq!(cache.len(), 2);
+
+        // Third insert evicts LRU (start=0).
+        assert!(cache.insert(snap(200, 40)));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.find_best_match(&(0..40).map(LlamaToken).collect::<Vec<_>>(), 0).is_none());
+        assert!(cache.find_best_match(&(100..140).map(LlamaToken).collect::<Vec<_>>(), 0).is_some());
+    }
+
+    #[test]
+    fn prefix_cache_picks_longest_matching_snapshot() {
+        let mut cache = PrefixCache::new(4);
+        cache.insert(snap(0, 40)); // matches 0..40
+        cache.insert(snap(0, 64)); // matches 0..64
+
+        let query: Vec<LlamaToken> = (0..70).map(LlamaToken).collect();
+        let (idx, matched) = cache.find_best_match(&query, 10).unwrap();
+        assert_eq!(matched, 64);
+        assert_eq!(cache.take(idx).unwrap().tokens.len(), 64);
+    }
+
+    #[test]
+    fn prefix_cache_disabled_when_zero_slots() {
+        let mut cache = PrefixCache::new(0);
+        assert!(!cache.insert(snap(0, 64)));
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn kv_cache_quant_maps_all_variants() {
+        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::F16), KvCacheType::F16);
+        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Bf16), KvCacheType::BF16);
+        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q8_0), KvCacheType::Q8_0);
+        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q5_1), KvCacheType::Q5_1);
+        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q5_0), KvCacheType::Q5_0);
+        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q4_1), KvCacheType::Q4_1);
+        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q4_0), KvCacheType::Q4_0);
+    }
+
+    #[test]
+    fn resolve_grammar_handles_text_json_object_and_schema() {
+        use crate::api::types::JsonSchemaSpec;
+        assert!(resolve_grammar_gbnf(None).unwrap().is_none());
+        assert!(resolve_grammar_gbnf(Some(&ResponseFormat::Text)).unwrap().is_none());
+
+        let obj_gbnf = resolve_grammar_gbnf(Some(&ResponseFormat::JsonObject))
+            .unwrap()
+            .expect("json_object must emit GBNF");
+        assert!(obj_gbnf.contains("root"));
+
+        let schema_spec = JsonSchemaSpec {
+            name: "person".into(),
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "age": { "type": "integer" }
+                },
+                "required": ["name", "age"],
+                "additionalProperties": false
+            }),
+            strict: Some(true),
+        };
+        let schema_gbnf = resolve_grammar_gbnf(Some(&ResponseFormat::JsonSchema {
+            json_schema: schema_spec,
+        }))
+        .unwrap()
+        .expect("json_schema must emit GBNF");
+        assert!(schema_gbnf.contains("root"));
+        assert!(schema_gbnf.contains("name"));
+        assert!(schema_gbnf.contains("age"));
     }
 }

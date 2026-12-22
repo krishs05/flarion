@@ -88,26 +88,32 @@ fn api_sub_router(
     app.with_state(state)
 }
 
+fn apply_shared_layers(app: Router, server_cfg: &ServerConfig) -> Router {
+    let app = app.layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES));
+    let app = if server_cfg.api_keys.is_empty() {
+        app
+    } else {
+        let auth_state = AuthState {
+            api_keys: Arc::new(server_cfg.api_keys.clone()),
+        };
+        app.layer(from_fn_with_state(auth_state, auth_middleware))
+    };
+    app.layer(TraceLayer::new_for_http())
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(300),
+        ))
+        .layer(build_cors_layer(server_cfg))
+}
+
 pub fn create_router(
     registry: Arc<BackendRegistry>,
     server_cfg: &ServerConfig,
     metrics_cfg: &MetricsConfig,
     metrics_handle: Option<Arc<PrometheusHandle>>,
 ) -> Router {
-    let auth_state = AuthState {
-        api_keys: Arc::new(server_cfg.api_keys.clone()),
-    };
-
     let state = ApiState { registry, admin: None };
-    api_sub_router(state, metrics_cfg, metrics_handle)
-        .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .layer(from_fn_with_state(auth_state, auth_middleware))
-        .layer(TraceLayer::new_for_http())
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(300),
-        ))
-        .layer(build_cors_layer(server_cfg))
+    apply_shared_layers(api_sub_router(state, metrics_cfg, metrics_handle), server_cfg)
 }
 
 pub fn create_router_with_admin(
@@ -117,24 +123,13 @@ pub fn create_router_with_admin(
     metrics_cfg: &MetricsConfig,
     metrics_handle: Option<Arc<PrometheusHandle>>,
 ) -> Router {
-    let auth_state = AuthState {
-        api_keys: Arc::new(server_cfg.api_keys.clone()),
-    };
-
     let state = ApiState { registry, admin: Some(admin_state.clone()) };
     // Merge the admin router into the already-state-resolved API sub-router,
     // producing a single `Router<()>` before shared middleware is applied.
     let app = api_sub_router(state, metrics_cfg, metrics_handle)
         .merge(admin_router(admin_state));
 
-    app.layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .layer(from_fn_with_state(auth_state, auth_middleware))
-        .layer(TraceLayer::new_for_http())
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(300),
-        ))
-        .layer(build_cors_layer(server_cfg))
+    apply_shared_layers(app, server_cfg)
 }
 
 #[cfg(test)]

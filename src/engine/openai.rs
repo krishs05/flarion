@@ -5,7 +5,9 @@ use futures_util::StreamExt;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::api::types::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse};
+use crate::api::types::{
+    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ResponseFormat,
+};
 use crate::config::ModelConfig;
 use crate::engine::backend::{InferenceBackend, ModelInfo};
 use crate::error::EngineError;
@@ -25,6 +27,8 @@ struct OpenAIRequest<'a> {
     stop: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     seed: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<&'a ResponseFormat>,
 }
 
 #[derive(Serialize)]
@@ -113,6 +117,7 @@ impl OpenAICompatibleBackend {
                 Some(&request.stop)
             },
             seed: request.seed,
+            response_format: request.response_format.as_ref(),
         }
     }
 
@@ -305,6 +310,12 @@ mod tests {
             gpu_layers: 99,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: api_key.map(String::from),
             base_url: None,
@@ -419,6 +430,10 @@ mod tests {
             max_tokens: 100,
             stop: vec![],
             seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         };
         let body = serde_json::to_value(backend.build_body(&req, false)).unwrap();
         assert_eq!(body["model"], "gpt-4o");
@@ -427,6 +442,10 @@ mod tests {
         assert_eq!(body["stream"], false);
         assert!(body.get("stop").is_none(), "empty stop should not be sent");
         assert!(body.get("seed").is_none(), "absent seed should not be sent");
+        assert!(
+            body.get("response_format").is_none(),
+            "absent response_format should not be sent"
+        );
     }
 
     #[test]
@@ -445,10 +464,15 @@ mod tests {
             max_tokens: 256,
             stop: vec!["END".into()],
             seed: Some(42),
+            response_format: Some(ResponseFormat::JsonObject),
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         };
         let body = serde_json::to_value(backend.build_body(&req, true)).unwrap();
         assert_eq!(body["stream"], true);
         assert_eq!(body["stop"][0], "END");
         assert_eq!(body["seed"], 42);
+        assert_eq!(body["response_format"]["type"], "json_object");
     }
 }

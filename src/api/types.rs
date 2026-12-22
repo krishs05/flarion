@@ -15,6 +15,31 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub stop: Vec<String>,
     pub seed: Option<u32>,
+    #[serde(default)]
+    pub response_format: Option<ResponseFormat>,
+    #[serde(default)]
+    pub top_k: Option<i32>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub repeat_penalty: Option<f32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    Text,
+    JsonObject,
+    JsonSchema { json_schema: JsonSchemaSpec },
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct JsonSchemaSpec {
+    pub name: String,
+    #[serde(default)]
+    pub schema: serde_json::Value,
+    #[serde(default)]
+    pub strict: Option<bool>,
 }
 
 fn default_temperature() -> f32 {
@@ -117,6 +142,10 @@ mod tests {
         assert_eq!(req.max_tokens, 2048);
         assert!(req.stop.is_empty());
         assert!(req.seed.is_none());
+        assert!(req.response_format.is_none());
+        assert!(req.top_k.is_none());
+        assert!(req.min_p.is_none());
+        assert!(req.repeat_penalty.is_none());
     }
 
     #[test]
@@ -195,4 +224,70 @@ mod tests {
         assert_eq!(json["data"][0]["owned_by"], "local");
     }
 
+    #[test]
+    fn test_response_format_text_roundtrip() {
+        let json = r#"{"type":"text"}"#;
+        let fmt: ResponseFormat = serde_json::from_str(json).unwrap();
+        assert!(matches!(fmt, ResponseFormat::Text));
+        let val = serde_json::to_value(&fmt).unwrap();
+        assert_eq!(val, serde_json::json!({"type": "text"}));
+    }
+
+    #[test]
+    fn test_response_format_json_object_roundtrip() {
+        let json = r#"{"type":"json_object"}"#;
+        let fmt: ResponseFormat = serde_json::from_str(json).unwrap();
+        assert!(matches!(fmt, ResponseFormat::JsonObject));
+        let val = serde_json::to_value(&fmt).unwrap();
+        assert_eq!(val, serde_json::json!({"type": "json_object"}));
+    }
+
+    #[test]
+    fn test_response_format_json_schema_roundtrip() {
+        let json = r#"{"type":"json_schema","json_schema":{"name":"person","schema":{"type":"object","properties":{"name":{"type":"string"}}},"strict":true}}"#;
+        let fmt: ResponseFormat = serde_json::from_str(json).unwrap();
+        match &fmt {
+            ResponseFormat::JsonSchema { json_schema } => {
+                assert_eq!(json_schema.name, "person");
+                assert_eq!(json_schema.schema["type"], "object");
+                assert_eq!(json_schema.strict, Some(true));
+            }
+            _ => panic!("expected JsonSchema variant"),
+        }
+        let val = serde_json::to_value(&fmt).unwrap();
+        assert_eq!(val["type"], "json_schema");
+        assert_eq!(val["json_schema"]["name"], "person");
+        assert_eq!(val["json_schema"]["strict"], true);
+    }
+
+    #[test]
+    fn test_response_format_json_schema_defaults() {
+        let json = r#"{"type":"json_schema","json_schema":{"name":"empty"}}"#;
+        let fmt: ResponseFormat = serde_json::from_str(json).unwrap();
+        match fmt {
+            ResponseFormat::JsonSchema { json_schema } => {
+                assert_eq!(json_schema.name, "empty");
+                assert_eq!(json_schema.schema, serde_json::Value::Null);
+                assert!(json_schema.strict.is_none());
+            }
+            _ => panic!("expected JsonSchema variant"),
+        }
+    }
+
+    #[test]
+    fn test_deserialize_sampling_and_response_format_fields() {
+        let json = r#"{
+            "model": "qwen3-8b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"},
+            "top_k": 40,
+            "min_p": 0.05,
+            "repeat_penalty": 1.1
+        }"#;
+        let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
+        assert!(matches!(req.response_format, Some(ResponseFormat::JsonObject)));
+        assert_eq!(req.top_k, Some(40));
+        assert_eq!(req.min_p, Some(0.05));
+        assert_eq!(req.repeat_penalty, Some(1.1));
+    }
 }

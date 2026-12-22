@@ -31,7 +31,9 @@ impl RequestTracker {
     /// a dropped subscriber just means no one is currently listening), then
     /// append to the ring buffer, evicting the oldest entry if at capacity.
     pub async fn record(&self, event: RequestEvent) {
-        let _ = self.tx.send(event.clone());
+        if self.tx.receiver_count() > 0 {
+            let _ = self.tx.send(event.clone());
+        }
         let mut guard = self.history.write().await;
         if guard.len() == self.capacity {
             guard.pop_front();
@@ -58,6 +60,9 @@ impl RequestTracker {
     }
 
     fn counter(&self, model_id: &str) -> Arc<AtomicUsize> {
+        if let Some(c) = self.in_flight.get(model_id) {
+            return c.value().clone();
+        }
         self.in_flight
             .entry(model_id.to_string())
             .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
@@ -65,24 +70,24 @@ impl RequestTracker {
     }
 
     pub fn in_flight_inc(&self, model_id: &str) {
-        self.counter(model_id).fetch_add(1, Ordering::SeqCst);
+        self.counter(model_id).fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn in_flight_dec(&self, model_id: &str) {
-        self.counter(model_id).fetch_sub(1, Ordering::SeqCst);
+        self.counter(model_id).fetch_sub(1, Ordering::Relaxed);
     }
 
     pub fn in_flight(&self, model_id: &str) -> u64 {
         self.in_flight
             .get(model_id)
-            .map(|c| c.load(Ordering::SeqCst) as u64)
+            .map(|c| c.load(Ordering::Relaxed) as u64)
             .unwrap_or(0)
     }
 
     pub fn in_flight_total(&self) -> u64 {
         self.in_flight
             .iter()
-            .map(|e| e.value().load(Ordering::SeqCst) as u64)
+            .map(|e| e.value().load(Ordering::Relaxed) as u64)
             .sum()
     }
 

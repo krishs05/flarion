@@ -65,16 +65,16 @@ impl InFlightStreamGuard {
     /// `status` is one of: "success" | "canceled" | "server_error".
     async fn finalize(mut self, status: &str, err_reason: Option<String>) {
         self.armed = false;
-        let Some(admin) = self.admin.clone() else { return };
+        let Some(admin) = self.admin.take() else { return };
         admin.tracker.in_flight_dec(&self.model_id);
         let duration_ms = self.started.elapsed().as_millis() as u64;
         let event = match status {
             "success" => crate::admin::types::RequestEvent::Completed {
-                id: self.req_id.clone(),
+                id: std::mem::take(&mut self.req_id),
                 ts: chrono::Utc::now().to_rfc3339(),
                 route: None,
                 matched_rule: None,
-                backend: self.backend_id.clone(),
+                backend: std::mem::take(&mut self.backend_id),
                 fallback_count: 0,
                 status: "ok".into(),
                 ttft_ms: None,
@@ -83,15 +83,15 @@ impl InFlightStreamGuard {
                 completion_tokens: 0,
             },
             "canceled" => crate::admin::types::RequestEvent::Canceled {
-                id: self.req_id.clone(),
+                id: std::mem::take(&mut self.req_id),
                 ts: chrono::Utc::now().to_rfc3339(),
-                backend: self.backend_id.clone(),
+                backend: std::mem::take(&mut self.backend_id),
                 duration_ms,
             },
             _ => crate::admin::types::RequestEvent::Failed {
-                id: self.req_id.clone(),
+                id: std::mem::take(&mut self.req_id),
                 ts: chrono::Utc::now().to_rfc3339(),
-                backend: self.backend_id.clone(),
+                backend: std::mem::take(&mut self.backend_id),
                 reason: err_reason.unwrap_or_else(|| status.to_string()),
                 duration_ms,
             },
@@ -149,7 +149,11 @@ pub async fn chat_completions(
     let model_id = request.model.clone();
     let is_stream = request.stream;
 
-    let req_id = format!("req_{}", uuid::Uuid::new_v4().simple());
+    let req_id = if admin.is_some() {
+        format!("req_{}", uuid::Uuid::new_v4().simple())
+    } else {
+        String::new()
+    };
 
     if is_stream {
         // Streaming: response headers are flushed before the first chunk, so
@@ -172,7 +176,7 @@ pub async fn chat_completions(
         let guard = InFlightStreamGuard {
             admin: admin.clone(),
             model_id: model_id.clone(),
-            req_id: req_id.clone(),
+            req_id,
             started: start,
             backend_id: model_id.clone(),
             armed: true,
@@ -210,7 +214,7 @@ pub async fn chat_completions(
         let saw_finish_w = saw_finish.clone();
         let stream = ReceiverStream::new(rx).map(move |chunk| {
             if chunk.choices.iter().any(|c| c.finish_reason.is_some()) {
-                saw_finish_w.store(true, std::sync::atomic::Ordering::SeqCst);
+                saw_finish_w.store(true, std::sync::atomic::Ordering::Release);
             }
             match serde_json::to_string(&chunk) {
                 Ok(data) => Ok::<_, Infallible>(Event::default().data(data)),
@@ -233,7 +237,7 @@ pub async fn chat_completions(
 
             let status = if err.is_some() {
                 "server_error"
-            } else if saw_finish_for_counter.load(std::sync::atomic::Ordering::SeqCst) {
+            } else if saw_finish_for_counter.load(std::sync::atomic::Ordering::Acquire) {
                 "success"
             } else {
                 // No finish_reason and no error → client-disconnect cancel.
@@ -241,8 +245,8 @@ pub async fn chat_completions(
             };
             metrics::counter!(
                 REQUESTS_TOTAL,
-                "route" => "streaming".to_string(),
-                "backend" => "streaming".to_string(),
+                "route" => "streaming",
+                "backend" => "streaming",
                 "status" => status,
             )
             .increment(1);
@@ -269,8 +273,8 @@ pub async fn chat_completions(
         // so use a coarse "streaming" label for the prompt-tokens histogram.
         metrics::histogram!(
             PROMPT_TOKENS,
-            "route" => "streaming".to_string(),
-            "backend" => "streaming".to_string(),
+            "route" => "streaming",
+            "backend" => "streaming",
         )
         .record(prompt_tokens);
 
@@ -330,7 +334,7 @@ pub async fn chat_completions(
             let duration_ms = start.elapsed().as_millis() as u64;
             let event = match &result {
                 Ok(resp) => crate::admin::types::RequestEvent::Completed {
-                    id: req_id.clone(),
+                    id: req_id,
                     ts: chrono::Utc::now().to_rfc3339(),
                     route: trace.route_id.clone(),
                     matched_rule: trace.rule.clone(),
@@ -343,7 +347,7 @@ pub async fn chat_completions(
                     completion_tokens: resp.usage.completion_tokens as u64,
                 },
                 Err(e) => crate::admin::types::RequestEvent::Failed {
-                    id: req_id.clone(),
+                    id: req_id,
                     ts: chrono::Utc::now().to_rfc3339(),
                     backend: trace.backend_id.clone().unwrap_or_else(|| model_id.clone()),
                     reason: e.to_string(),
@@ -447,6 +451,10 @@ mod admin_emission_tests {
             max_tokens: 32,
             stop: vec![],
             seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
         }
     }
 

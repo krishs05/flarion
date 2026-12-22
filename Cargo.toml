@@ -59,3 +59,8 @@ path = "scripts/generate-ascii-fallback.rs"
 default = []
 cuda = ["llama-cpp-2/cuda"]
 hf_cuda = []
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+

@@ -15,6 +15,12 @@ pub const REQUEST_DURATION_SECONDS: &str = "flarion_request_duration_seconds";
 pub const PROMPT_TOKENS: &str = "flarion_prompt_tokens";
 pub const COMPLETION_TOKENS: &str = "flarion_completion_tokens";
 
+pub const KV_CACHE_HITS_TOTAL: &str = "flarion_kv_cache_hits_total";
+pub const KV_CACHE_MISSES_TOTAL: &str = "flarion_kv_cache_misses_total";
+pub const KV_CACHE_HIT_TOKENS_TOTAL: &str = "flarion_kv_cache_hit_tokens_total";
+pub const KV_CACHE_PREFILL_TOKENS_TOTAL: &str = "flarion_kv_cache_prefill_tokens_total";
+pub const KV_CACHE_EVICTIONS_TOTAL: &str = "flarion_kv_cache_evictions_total";
+
 pub const BUILD_INFO: &str = "flarion_build_info";
 
 const SECONDS_BUCKETS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0];
@@ -68,6 +74,26 @@ pub fn install() -> Result<Arc<PrometheusHandle>, String> {
         "flarion_model_evictions_total",
         "Model evictions triggered to free VRAM, labeled by reason (lru)"
     );
+    metrics::describe_counter!(
+        KV_CACHE_HITS_TOTAL,
+        "KV cache prefix lookup hits, labeled by model"
+    );
+    metrics::describe_counter!(
+        KV_CACHE_MISSES_TOTAL,
+        "KV cache prefix lookup misses, labeled by model"
+    );
+    metrics::describe_counter!(
+        KV_CACHE_HIT_TOKENS_TOTAL,
+        "Tokens served from KV cache prefix hits, labeled by model"
+    );
+    metrics::describe_counter!(
+        KV_CACHE_PREFILL_TOKENS_TOTAL,
+        "Prompt tokens prefilled after KV cache lookup, labeled by model"
+    );
+    metrics::describe_counter!(
+        KV_CACHE_EVICTIONS_TOTAL,
+        "KV cache entry evictions, labeled by model"
+    );
 
     metrics::gauge!(BUILD_INFO, "version" => env!("CARGO_PKG_VERSION").to_string()).set(1.0);
 
@@ -99,6 +125,30 @@ pub fn set_vram_reserved_on_gpu(model_id: &str, gpu_id: u32, mb: u64) {
     .set(mb as f64);
 }
 
+/// Record a KV cache prefix lookup outcome for `model_id`.
+pub fn record_kv_cache_lookup(
+    model_id: &str,
+    hit_tokens: usize,
+    prefill_tokens: usize,
+    evicted: bool,
+) {
+    let model = model_id.to_string();
+    if hit_tokens > 0 {
+        metrics::counter!(KV_CACHE_HITS_TOTAL, "model" => model.clone()).increment(1);
+        metrics::counter!(KV_CACHE_HIT_TOKENS_TOTAL, "model" => model.clone())
+            .increment(hit_tokens as u64);
+    } else {
+        metrics::counter!(KV_CACHE_MISSES_TOTAL, "model" => model.clone()).increment(1);
+    }
+    if prefill_tokens > 0 {
+        metrics::counter!(KV_CACHE_PREFILL_TOKENS_TOTAL, "model" => model.clone())
+            .increment(prefill_tokens as u64);
+    }
+    if evicted {
+        metrics::counter!(KV_CACHE_EVICTIONS_TOTAL, "model" => model).increment(1);
+    }
+}
+
 /// GET /metrics handler — renders the current snapshot in Prometheus text format.
 pub async fn metrics_handler(State(handle): State<Arc<PrometheusHandle>>) -> Response {
     (StatusCode::OK, handle.render()).into_response()
@@ -121,5 +171,10 @@ mod tests {
         assert!(REQUEST_DURATION_SECONDS.starts_with("flarion_"));
         assert!(PROMPT_TOKENS.starts_with("flarion_"));
         assert!(COMPLETION_TOKENS.starts_with("flarion_"));
+        assert!(KV_CACHE_HITS_TOTAL.starts_with("flarion_"));
+        assert!(KV_CACHE_MISSES_TOTAL.starts_with("flarion_"));
+        assert!(KV_CACHE_HIT_TOKENS_TOTAL.starts_with("flarion_"));
+        assert!(KV_CACHE_PREFILL_TOKENS_TOTAL.starts_with("flarion_"));
+        assert!(KV_CACHE_EVICTIONS_TOTAL.starts_with("flarion_"));
     }
 }

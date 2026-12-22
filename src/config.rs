@@ -350,6 +350,18 @@ pub struct ModelConfig {
     pub gpu_layers: u32,
     pub threads: Option<u32>,
     pub batch_size: Option<u32>,
+    #[serde(default)]
+    pub ubatch_size: Option<u32>,
+    #[serde(default)]
+    pub kv_cache_type_k: Option<KvCacheQuant>,
+    #[serde(default)]
+    pub kv_cache_type_v: Option<KvCacheQuant>,
+    #[serde(default)]
+    pub use_mmap: Option<bool>,
+    #[serde(default)]
+    pub use_mlock: Option<bool>,
+    #[serde(default)]
+    pub prefix_cache_slots: Option<usize>,
     pub seed: Option<u32>,
 
     // Cloud-only
@@ -426,6 +438,24 @@ pub enum Dtype {
     Q4KM,
     #[serde(rename = "q8_0")]
     Q8_0,
+}
+
+/// KV-cache quantization format for the local llama.cpp backend.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KvCacheQuant {
+    F16,
+    Bf16,
+    #[serde(rename = "q8_0")]
+    Q8_0,
+    #[serde(rename = "q5_1")]
+    Q5_1,
+    #[serde(rename = "q5_0")]
+    Q5_0,
+    #[serde(rename = "q4_1")]
+    Q4_1,
+    #[serde(rename = "q4_0")]
+    Q4_0,
 }
 
 /// LoRA adapter loaded at model load time (merge-only in Wave 7).
@@ -1229,6 +1259,12 @@ mod tests {
             gpu_layers: 99,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: None,
             base_url: None,
@@ -1256,6 +1292,12 @@ mod tests {
             gpu_layers: 99,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: api_key.map(String::from),
             base_url: None,
@@ -1555,6 +1597,12 @@ path = "/tmp/x.gguf"
                 gpu_layers: 99,
                 threads: None,
                 batch_size: None,
+                ubatch_size: None,
+                kv_cache_type_k: None,
+                kv_cache_type_v: None,
+                use_mmap: None,
+                use_mlock: None,
+                prefix_cache_slots: None,
                 seed: None,
                 api_key: None,
                 base_url: None,
@@ -2562,6 +2610,12 @@ vram_mb = 6000
             gpu_layers: 0,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: Some("k".into()),
             base_url: Some("https://api.openai.com/v1".into()),
@@ -2594,6 +2648,12 @@ vram_mb = 6000
             gpu_layers: 0,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: Some("k".into()),
             base_url: Some("https://api.openai.com/v1".into()),
@@ -2727,6 +2787,12 @@ vram_mb = 6000
             gpu_layers: 99,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: Some("k".into()),
             base_url: Some("https://api.openai.com/v1".into()),
@@ -2770,6 +2836,12 @@ vram_mb = 6000
                 gpu_layers: 99,
                 threads: None,
                 batch_size: None,
+                ubatch_size: None,
+                kv_cache_type_k: None,
+                kv_cache_type_v: None,
+                use_mmap: None,
+                use_mlock: None,
+                prefix_cache_slots: None,
                 seed: None,
                 api_key: None,
                 base_url: None,
@@ -2794,6 +2866,12 @@ vram_mb = 6000
                 gpu_layers: 99,
                 threads: None,
                 batch_size: None,
+                ubatch_size: None,
+                kv_cache_type_k: None,
+                kv_cache_type_v: None,
+                use_mmap: None,
+                use_mlock: None,
+                prefix_cache_slots: None,
                 seed: None,
                 api_key: None,
                 base_url: None,
@@ -2818,6 +2896,12 @@ vram_mb = 6000
                 gpu_layers: 99,
                 threads: None,
                 batch_size: None,
+                ubatch_size: None,
+                kv_cache_type_k: None,
+                kv_cache_type_v: None,
+                use_mmap: None,
+                use_mlock: None,
+                prefix_cache_slots: None,
                 seed: None,
                 api_key: None,
                 base_url: None,
@@ -3006,6 +3090,12 @@ vram_mb = 6000
             gpu_layers: 99,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: None,
             base_url: None,
@@ -3041,6 +3131,12 @@ vram_mb = 6000
             gpu_layers: 99,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: Some("k".into()),
             base_url: Some("https://api.openai.com/v1".into()),
@@ -3169,6 +3265,12 @@ vram_mb = 6000
                 gpu_layers: 99,
                 threads: None,
                 batch_size: None,
+                ubatch_size: None,
+                kv_cache_type_k: None,
+                kv_cache_type_v: None,
+                use_mmap: None,
+                use_mlock: None,
+                prefix_cache_slots: None,
                 seed: None,
                 api_key: None,
                 base_url: None,
@@ -3229,6 +3331,12 @@ vram_mb = 6000
                 gpu_layers: 99,
                 threads: None,
                 batch_size: None,
+                ubatch_size: None,
+                kv_cache_type_k: None,
+                kv_cache_type_v: None,
+                use_mmap: None,
+                use_mlock: None,
+                prefix_cache_slots: None,
                 seed: None,
                 api_key: None,
                 base_url: None,
@@ -3405,6 +3513,12 @@ path = "/tmp/m.gguf"
             gpu_layers: 99,
             threads: None,
             batch_size: None,
+            ubatch_size: None,
+            kv_cache_type_k: None,
+            kv_cache_type_v: None,
+            use_mmap: None,
+            use_mlock: None,
+            prefix_cache_slots: None,
             seed: None,
             api_key: None,
             base_url: None,
@@ -3559,5 +3673,66 @@ request_history_size = 250
     fn admin_config_default_value_is_1000() {
         let ac = AdminConfig::default();
         assert_eq!(ac.request_history_size, 1000);
+    }
+
+    #[test]
+    fn model_config_perf_fields_default_to_none() {
+        let toml_str = r#"
+[server]
+host = "127.0.0.1"
+port = 8080
+
+[[models]]
+id = "local-m"
+backend = "local"
+path = "/tmp/model.gguf"
+"#;
+        let cfg: FlarionConfig = toml::from_str(toml_str).unwrap();
+        let m = &cfg.models[0];
+        assert_eq!(m.ubatch_size, None);
+        assert_eq!(m.kv_cache_type_k, None);
+        assert_eq!(m.kv_cache_type_v, None);
+        assert_eq!(m.use_mmap, None);
+        assert_eq!(m.use_mlock, None);
+        assert_eq!(m.prefix_cache_slots, None);
+    }
+
+    #[test]
+    fn model_config_perf_fields_and_kv_cache_quant_deserialize() {
+        let toml_str = r#"
+[server]
+host = "127.0.0.1"
+port = 8080
+
+[[models]]
+id = "m1"
+backend = "local"
+path = "/tmp/m1.gguf"
+ubatch_size = 256
+kv_cache_type_k = "q8_0"
+kv_cache_type_v = "q4_0"
+use_mmap = false
+use_mlock = true
+prefix_cache_slots = 4
+
+[[models]]
+id = "m2"
+backend = "local"
+path = "/tmp/m2.gguf"
+kv_cache_type_k = "bf16"
+kv_cache_type_v = "f16"
+"#;
+        let cfg: FlarionConfig = toml::from_str(toml_str).unwrap();
+        let m1 = &cfg.models[0];
+        assert_eq!(m1.ubatch_size, Some(256));
+        assert_eq!(m1.kv_cache_type_k, Some(KvCacheQuant::Q8_0));
+        assert_eq!(m1.kv_cache_type_v, Some(KvCacheQuant::Q4_0));
+        assert_eq!(m1.use_mmap, Some(false));
+        assert_eq!(m1.use_mlock, Some(true));
+        assert_eq!(m1.prefix_cache_slots, Some(4));
+
+        let m2 = &cfg.models[1];
+        assert_eq!(m2.kv_cache_type_k, Some(KvCacheQuant::Bf16));
+        assert_eq!(m2.kv_cache_type_v, Some(KvCacheQuant::F16));
     }
 }
