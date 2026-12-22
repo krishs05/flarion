@@ -1,5 +1,7 @@
+mod cpu;
 mod inference;
 mod protocol;
+mod template;
 mod worker;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};

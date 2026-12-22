@@ -405,10 +405,12 @@ pub struct ModelConfig {
     /// YaRN original training context size.
     #[serde(default)]
     pub yarn_orig_ctx: Option<u32>,
-    /// Enable pure-Rust n-gram speculative decoding for greedy generation.
+    /// Enable n-gram speculative decoding (default `true`). Every kept token is the
+    /// one the model itself picks, so this changes speed, not the distribution.
     #[serde(default)]
     pub speculative_ngram: Option<bool>,
-    /// Maximum speculative draft tokens per step (valid range: 1..=16).
+    /// Maximum speculative draft tokens per step (valid range: 1..=64, default 32).
+    /// The length adapts per request below this ceiling.
     #[serde(default)]
     pub speculative_draft_max: Option<usize>,
     /// Concurrent continuous-batching slots for the local llama.cpp backend
@@ -789,7 +791,7 @@ impl FlarionConfig {
                         });
                     }
                     if let Some(draft_max) = m.speculative_draft_max
-                        && !(1..=16).contains(&draft_max)
+                        && !(1..=64).contains(&draft_max)
                     {
                         return Err(ConfigError::InvalidSpeculativeDraftMax {
                             id: m.id.clone(),
@@ -1380,7 +1382,7 @@ pub enum ConfigError {
     InvalidRopeFreqBase { id: String, value: f32 },
     #[error("model '{id}': rope_freq_scale must be finite and > 0.0 (got {value})")]
     InvalidRopeFreqScale { id: String, value: f32 },
-    #[error("model '{id}': speculative_draft_max must be in 1..=16 (got {value})")]
+    #[error("model '{id}': speculative_draft_max must be in 1..=64 (got {value})")]
     InvalidSpeculativeDraftMax { id: String, value: usize },
     #[error("model '{id}': parallel_slots must be in 1..=64 (got {value})")]
     InvalidParallelSlots { id: String, value: u32 },
@@ -4288,7 +4290,7 @@ rope_scaling_type = "none"
             );
         }
 
-        for bad_max in [0, 17, 64] {
+        for bad_max in [0, 65, 1000] {
             let mut m = local_cfg("m", path.clone());
             m.speculative_draft_max = Some(bad_max);
             let mut cfg = FlarionConfig {
@@ -4307,7 +4309,7 @@ rope_scaling_type = "none"
         let mut ok = local_cfg("m", path);
         ok.rope_freq_base = Some(10000.0);
         ok.rope_freq_scale = Some(0.25);
-        ok.speculative_draft_max = Some(16);
+        ok.speculative_draft_max = Some(64);
         let mut cfg = FlarionConfig {
             models: vec![ok],
             ..FlarionConfig::default()

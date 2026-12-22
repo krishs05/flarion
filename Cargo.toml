@@ -9,9 +9,13 @@ repository = "https://github.com/krishs05/flarion"
 [dependencies]
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
-llama-cpp-2 = "0.1"
+llama-cpp-2 = "0.1.161"
+# Direct dependency only so build.rs can locate the CPU backend modules.
+llama-cpp-sys-2 = { version = "0.1.161", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+minijinja = { version = "2", features = ["builtins", "json", "fuel", "preserve_order"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -58,6 +62,10 @@ path = "scripts/generate-ascii-fallback.rs"
 [features]
 default = []
 cuda = ["llama-cpp-2/cuda"]
+# Build one CPU backend per instruction-set level (AVX2, AVX-512, AMX, ...) and
+# pick the best one at startup. The binary then needs the shared libraries that
+# the build places next to it.
+cpu-dispatch = ["llama-cpp-2/dynamic-backends", "dep:llama-cpp-sys-2"]
 hf_cuda = []
 
 [profile.release]

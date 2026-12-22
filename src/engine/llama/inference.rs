@@ -14,8 +14,7 @@ use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams, RopeScalingT
 use llama_cpp_2::llama_backend::LlamaBackend as LlamaCppBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::{AddBos, LlamaChatMessage, LlamaChatTemplate, LlamaModel};
-use llama_cpp_2::openai::OpenAIChatTemplateParams;
+use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
@@ -27,6 +26,7 @@ use crate::config::{FlashAttnMode, KvCacheQuant, ModelConfig, RopeScalingMode};
 use crate::error::EngineError;
 
 use super::protocol::WorkerCommand;
+use super::template::PromptFormatter;
 
 const DEFAULT_BATCH_SIZE: usize = 2048;
 const DEFAULT_UBATCH_SIZE: u32 = 512;
@@ -35,14 +35,16 @@ const DEFAULT_PREFIX_CACHE_SLOTS: usize = 4;
 const MIN_SNAPSHOT_TOKENS: usize = 32;
 /// Safety cap on a single KV snapshot buffer (256 MiB) to avoid unbounded RAM use.
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
-/// Initial buffer size passed to `token_to_piece_bytes` (avoids retries for 9..=32B tokens).
-const PIECE_BYTES_INIT: usize = 32;
-/// Primary n-gram length for lossless greedy prompt-lookup speculative decoding.
+/// Primary n-gram length for lossless prompt-lookup speculative decoding.
 const SPEC_NGRAM_PRIMARY: usize = 4;
 /// Shorter fallback n-gram length when no primary match exists.
 const SPEC_NGRAM_FALLBACK: usize = 3;
-/// Maximum draft tokens verified in one batch alongside the pending token.
-const SPEC_MAX_DRAFT: usize = 6;
+/// Draft length a request starts with, and returns to after a poor guess.
+const SPEC_START_DRAFT: usize = 6;
+/// Default ceiling for the adaptive draft length.
+const SPEC_MAX_DRAFT: usize = 32;
+/// Stop comparing further back once a match is this long: it is unambiguous.
+const SPEC_MATCH_CONTEXT: usize = 32;
 /// Shorter draft cap for fallback 3-gram matches to limit wasted verify compute.
 const SPEC_FALLBACK_MAX_DRAFT: usize = 3;
 /// Bound backward history scan so prompt lookup stays fast on very long contexts.
@@ -163,16 +165,6 @@ impl PrefixCache {
     }
 }
 
-/// Remembers which chat-template rendering path succeeded so subsequent requests
-/// never retry a failing legacy API, log warnings, or re-probe fallbacks.
-pub(super) enum TemplateMode {
-    Unknown(LlamaChatTemplate),
-    Legacy(LlamaChatTemplate),
-    OaiCompat(LlamaChatTemplate),
-    GemmaFallback,
-    ChatMl,
-}
-
 /// Compute `(n_threads, n_threads_batch)`. When explicitly configured, use the
 /// configured value for both. Otherwise cap single-token decode threads at 8 to
 /// avoid barrier contention on high-core machines while letting batch prefill
@@ -223,17 +215,6 @@ pub(super) fn chunk_ranges(len: usize, chunk_size: usize) -> Vec<(usize, usize)>
         start = end;
     }
     ranges
-}
-
-/// Returns `true` only when sampling is completely stateless pure greedy argmax
-/// (no grammar constraints and no repeat penalty), so batched prompt-lookup
-/// speculative verification is mathematically equivalent to sequential decode.
-pub(super) fn is_pure_greedy_decoding(request: &ChatCompletionRequest) -> bool {
-    let has_grammar = !matches!(request.response_format, None | Some(ResponseFormat::Text));
-    let has_repeat_penalty = request
-        .repeat_penalty
-        .is_some_and(|penalty| (penalty - 1.0).abs() > f32::EPSILON);
-    request.temperature <= 0.0 && !has_grammar && !has_repeat_penalty
 }
 
 /// Compute the maximum draft token count that fits inside `configured_max_draft`,
@@ -302,6 +283,104 @@ impl SpecBackoff {
     }
 }
 
+/// Per-request prompt-lookup speculation.
+///
+/// Lossless for every sampler, not only greedy: a drafted token is kept only
+/// if sampling the model's own logits at that position, with the sampler state
+/// of the tokens before it, picks the same token. The sampler advances exactly
+/// once per emitted token, as it does without drafts.
+pub(super) struct Speculator {
+    max_draft: usize,
+    cap: usize,
+    backoff: SpecBackoff,
+    pub(super) draft: Vec<LlamaToken>,
+    steps: usize,
+    proposed: usize,
+    accepted: usize,
+}
+
+impl Speculator {
+    /// `None` when speculation is disabled for this model.
+    pub(super) fn for_model(config: &ModelConfig) -> Option<Self> {
+        if !config.speculative_ngram.unwrap_or(true) {
+            return None;
+        }
+        let max_draft = config
+            .speculative_draft_max
+            .unwrap_or(SPEC_MAX_DRAFT)
+            .max(1);
+        Some(Self {
+            max_draft,
+            cap: SPEC_START_DRAFT.min(max_draft),
+            backoff: SpecBackoff::default(),
+            draft: Vec::with_capacity(max_draft),
+            steps: 0,
+            proposed: 0,
+            accepted: 0,
+        })
+    }
+
+    /// Fill `draft` with up to `limit` guesses for what follows
+    /// `[history..., pending]`.
+    pub(super) fn propose(
+        &mut self,
+        history: &[LlamaToken],
+        pending: LlamaToken,
+        pool: &NgramPool,
+        limit: usize,
+    ) {
+        self.draft.clear();
+        let cap = self.cap.min(limit);
+        if cap == 0 || !self.backoff.should_draft() {
+            return;
+        }
+        find_ngram_draft_into(history, pending, SPEC_NGRAM_PRIMARY, cap, &mut self.draft);
+        if self.draft.is_empty() {
+            pool.lookup_into(history, pending, cap, &mut self.draft);
+        }
+        if self.draft.is_empty() && self.backoff.allow_fallback_ngram() {
+            find_ngram_draft_into(
+                history,
+                pending,
+                SPEC_NGRAM_FALLBACK,
+                cap.min(SPEC_FALLBACK_MAX_DRAFT),
+                &mut self.draft,
+            );
+        }
+    }
+
+    /// Learn from a verified draft: grow while whole drafts are accepted, fall
+    /// back to short ones as soon as a guess runs off course.
+    pub(super) fn record(&mut self, accepted: usize) {
+        let proposed = self.draft.len();
+        if proposed == 0 {
+            return;
+        }
+        self.steps += 1;
+        self.proposed += proposed;
+        self.accepted += accepted;
+        self.backoff.record_step(accepted);
+        self.cap = if accepted == proposed {
+            (self.cap * 2).min(self.max_draft)
+        } else {
+            (accepted + 1).clamp(SPEC_START_DRAFT.min(self.max_draft), self.max_draft)
+        };
+    }
+
+    fn log_summary(&self, model_id: &str, completion_tokens: u32) {
+        if self.steps > 0 {
+            debug!(
+                model_id,
+                spec_steps = self.steps,
+                spec_proposed = self.proposed,
+                spec_accepted = self.accepted,
+                completion_tokens,
+                "n-gram speculative decoding summary"
+            );
+        }
+    }
+}
+
 /// Search `history` for the most recent earlier occurrence of its trailing
 /// `n`-token n-gram and return up to `max_draft` tokens that immediately followed it.
 #[cfg(test)]
@@ -340,23 +419,36 @@ pub(super) fn find_ngram_draft_into(
     // one token follows the matched n-gram.
     let max_start_exclusive = total_len - n;
     let min_start = max_start_exclusive.saturating_sub(NGRAM_SEARCH_WINDOW);
+    // Of all occurrences, continue the one that shares the longest context with
+    // the tail; ties go to the most recent. Repeated snippets (code, tables)
+    // otherwise send long drafts down the wrong copy.
+    let mut best: Option<(usize, usize)> = None;
     for start in (min_start..max_start_exclusive).rev() {
-        if prefix[start + tail_prefix_len] == tail
-            && &prefix[start..start + tail_prefix_len] == needle_prefix
+        if prefix[start + tail_prefix_len] != tail
+            || &prefix[start..start + tail_prefix_len] != needle_prefix
         {
-            let follow_start = start + n;
-            let follow_end = (follow_start + max_draft).min(total_len);
-            out.reserve(follow_end - follow_start);
-            for idx in follow_start..follow_end {
-                let tok = if idx < prefix.len() {
-                    prefix[idx]
-                } else {
-                    tail
-                };
-                out.push(tok);
-            }
-            return;
+            continue;
         }
+        let context = prefix[..start]
+            .iter()
+            .rev()
+            .zip(prefix[..prefix.len() - tail_prefix_len].iter().rev())
+            .take(SPEC_MATCH_CONTEXT)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if best.is_none_or(|(_, c)| context > c) {
+            best = Some((start, context));
+            if context == SPEC_MATCH_CONTEXT {
+                break;
+            }
+        }
+    }
+    if let Some((start, _)) = best {
+        let follow_start = start + n;
+        let follow_end = (follow_start + max_draft).min(total_len);
+        out.extend(
+            (follow_start..follow_end).map(|i| prefix.get(i).copied().unwrap_or(tail)),
+        );
     }
 }
 
@@ -539,134 +631,6 @@ pub(super) fn prefill_chunk_cap(remaining_budget: usize, has_active_decode: bool
     }
 }
 
-/// Format chat messages into a prompt using the cached `TemplateMode`.
-/// On the first request (`Unknown`), probes legacy → OAI-compat Jinja → Gemma
-/// turn fallback and updates `mode` so future calls go straight to the winner.
-pub(super) fn format_prompt(
-    model: &LlamaModel,
-    mode: &mut TemplateMode,
-    messages: &[ChatMessage],
-) -> Result<String, EngineError> {
-    match mode {
-        TemplateMode::Legacy(template) => apply_model_template(model, template, messages),
-        TemplateMode::OaiCompat(template) => apply_oaicompat_template(model, template, messages),
-        TemplateMode::GemmaFallback => Ok(format_gemma_turn_fallback(messages)),
-        TemplateMode::ChatMl => Ok(format_chatml_fallback(messages)),
-        TemplateMode::Unknown(_) => {
-            let prev = std::mem::replace(mode, TemplateMode::ChatMl);
-            let TemplateMode::Unknown(template) = prev else {
-                unreachable!()
-            };
-            match apply_model_template(model, &template, messages) {
-                Ok(s) => {
-                    *mode = TemplateMode::Legacy(template);
-                    Ok(s)
-                }
-                Err(e) => {
-                    warn!(error = %e, "legacy chat template failed, switching to Jinja OAI-compat path");
-                    match apply_oaicompat_template(model, &template, messages) {
-                        Ok(s) => {
-                            *mode = TemplateMode::OaiCompat(template);
-                            Ok(s)
-                        }
-                        Err(e2) => {
-                            warn!(error = %e2, "OAI-compat chat template failed, switching to Gemma-style fallback");
-                            *mode = TemplateMode::GemmaFallback;
-                            Ok(format_gemma_turn_fallback(messages))
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn apply_model_template(
-    model: &LlamaModel,
-    template: &LlamaChatTemplate,
-    messages: &[ChatMessage],
-) -> Result<String, EngineError> {
-    let mut chat_messages = Vec::with_capacity(messages.len());
-    for m in messages {
-        chat_messages.push(
-            LlamaChatMessage::new(m.role.clone(), m.content.clone())
-                .map_err(|e| EngineError::InferenceFailed(format!("chat message error: {e}")))?,
-        );
-    }
-
-    model
-        .apply_chat_template(template, &chat_messages, true)
-        .map_err(|e| EngineError::InferenceFailed(format!("failed to apply chat template: {e}")))
-}
-
-fn apply_oaicompat_template(
-    model: &LlamaModel,
-    template: &LlamaChatTemplate,
-    messages: &[ChatMessage],
-) -> Result<String, EngineError> {
-    let messages_json = serde_json::to_string(messages).map_err(|e| {
-        EngineError::InferenceFailed(format!("serialize messages for chat template: {e}"))
-    })?;
-    let params = OpenAIChatTemplateParams {
-        messages_json: &messages_json,
-        tools_json: None,
-        tool_choice: None,
-        json_schema: None,
-        grammar: None,
-        reasoning_format: None,
-        chat_template_kwargs: None,
-        add_generation_prompt: true,
-        use_jinja: true,
-        parallel_tool_calls: false,
-        enable_thinking: false,
-        add_bos: false,
-        add_eos: false,
-        parse_tool_calls: false,
-    };
-    model
-        .apply_chat_template_oaicompat(template, &params)
-        .map(|r| r.prompt)
-        .map_err(|e| EngineError::InferenceFailed(format!("OAI-compat chat template failed: {e}")))
-}
-
-fn format_gemma_turn_fallback(messages: &[ChatMessage]) -> String {
-    let est: usize = messages.iter().map(|m| m.content.len() + 36).sum::<usize>() + 24;
-    let mut prompt = String::with_capacity(est);
-    for msg in messages {
-        let role = match msg.role.as_str() {
-            "user" => "user",
-            "assistant" => "model",
-            "system" => "user",
-            _ => "user",
-        };
-        prompt.push_str("<start_of_turn>");
-        prompt.push_str(role);
-        prompt.push('\n');
-        prompt.push_str(&msg.content);
-        prompt.push_str("<end_of_turn>\n");
-    }
-    prompt.push_str("<start_of_turn>model\n");
-    prompt
-}
-
-fn format_chatml_fallback(messages: &[ChatMessage]) -> String {
-    let est: usize = messages
-        .iter()
-        .map(|m| m.role.len() + m.content.len() + 28)
-        .sum::<usize>()
-        + 24;
-    let mut prompt = String::with_capacity(est);
-    for msg in messages {
-        prompt.push_str("<|im_start|>");
-        prompt.push_str(&msg.role);
-        prompt.push('\n');
-        prompt.push_str(&msg.content);
-        prompt.push_str("<|im_end|>\n");
-    }
-    prompt.push_str("<|im_start|>assistant\n");
-    prompt
-}
-
 pub(super) fn resolve_grammar_gbnf(
     response_format: Option<&ResponseFormat>,
 ) -> Result<Option<String>, EngineError> {
@@ -710,7 +674,13 @@ pub(super) fn build_sampler(
     if let Some(penalty) = request.repeat_penalty
         && (penalty - 1.0).abs() > f32::EPSILON
     {
-        samplers.push(LlamaSampler::penalties(64, penalty, 0.0, 0.0));
+        samplers.push(LlamaSampler::penalties(
+            model.vocab().n_tokens(),
+            64,
+            penalty,
+            0.0,
+            0.0,
+        ));
     }
 
     if request.temperature <= 0.0 {
@@ -830,6 +800,23 @@ pub(super) trait ModelAdapter: 'static {
 /// llama.cpp allows only one `llama_backend_init` per process; each worker
 /// thread used to call `LlamaCppBackend::init()`, which failed for the second
 /// local model (`BackendAlreadyInitialized`).
+/// Decode one token into `out`, holding back incomplete UTF-8 in `decoder`.
+fn decode_piece(
+    model: &LlamaModel,
+    token: LlamaToken,
+    decoder: &mut encoding_rs::Decoder,
+    bytes: &mut Vec<u8>,
+    out: &mut String,
+) {
+    bytes.clear();
+    out.clear();
+    model
+        .vocab()
+        .token_to_piece_into(token, bytes, false, None);
+    out.reserve(decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(0));
+    let _ = decoder.decode_to_string(bytes, out, false);
+}
+
 static LLAMA_CPP_BACKEND: Mutex<Option<&'static LlamaCppBackend>> = Mutex::new(None);
 
 fn llama_cpp_backend() -> Result<&'static LlamaCppBackend, EngineError> {
@@ -837,6 +824,7 @@ fn llama_cpp_backend() -> Result<&'static LlamaCppBackend, EngineError> {
     if let Some(b) = *guard {
         return Ok(b);
     }
+    super::cpu::load_backends().map_err(EngineError::ModelLoadFailed)?;
     let b = LlamaCppBackend::init().map_err(|e| {
         EngineError::ModelLoadFailed(format!("failed to init llama backend: {e}"))
     })?;
@@ -855,14 +843,14 @@ struct LlamaState {
     /// In-RAM LRU of evicted sequence snapshots to preserve shared prefixes
     /// across interleaved requests (disabled in multi-slot mode).
     prefix_cache: PrefixCache,
-    /// Cross-request rolling 4-gram pool for single-slot greedy spec decode.
+    /// Cross-request rolling 4-gram pool for speculative decoding.
     ngram_pool: NgramPool,
-    /// Cached chat-template rendering mode (avoids re-probing/warning per request).
-    template_mode: TemplateMode,
+    formatter: PromptFormatter,
     /// Reusable batch buffer bounded to `batch_capacity`.
     batch: LlamaBatch<'static>,
     batch_capacity: usize,
-    /// Reusable UTF-8 piece decode buffer.
+    /// Reusable token decode buffers.
+    piece_bytes: Vec<u8>,
     piece_buf: String,
     model: Box<LlamaModel>,
 }
@@ -1074,13 +1062,10 @@ impl ModelAdapter for LlamaAdapter {
             .new_context(backend, ctx_params)
             .map_err(|e| EngineError::ModelLoadFailed(format!("context creation failed: {e}")))?;
 
-        let template_mode = match model.chat_template(None) {
-            Ok(t) => TemplateMode::Unknown(t),
-            Err(_) => TemplateMode::ChatMl,
-        };
-        let has_chat_template = !matches!(template_mode, TemplateMode::ChatMl);
+        let formatter = PromptFormatter::new(&model);
+        let has_chat_template = formatter.has_template();
         let batch = LlamaBatch::new(batch_capacity, 1);
-        let ngram_pool_cap = if n_slots == 1 && config.speculative_ngram.unwrap_or(true) {
+        let ngram_pool_cap = if config.speculative_ngram.unwrap_or(true) {
             NGRAM_POOL_MAX_ENTRIES
         } else {
             0
@@ -1108,10 +1093,11 @@ impl ModelAdapter for LlamaAdapter {
             cached_tokens: Vec::new(),
             prefix_cache: PrefixCache::new(prefix_cache_slots),
             ngram_pool: NgramPool::new(ngram_pool_cap),
-            template_mode,
+            formatter,
             batch,
             batch_capacity,
-            piece_buf: String::with_capacity(PIECE_BYTES_INIT),
+            piece_bytes: Vec::with_capacity(32),
+            piece_buf: String::with_capacity(32),
             model,
         });
         Ok(())
@@ -1128,18 +1114,7 @@ impl ModelAdapter for LlamaAdapter {
             .as_mut()
             .ok_or_else(|| EngineError::InferenceFailed("model not loaded".into()))?;
 
-        let prompt = format_prompt(&state.model, &mut state.template_mode, &request.messages)?;
-        let tokens = state
-            .model
-            .str_to_token(&prompt, AddBos::Never)
-            .map_err(|e| EngineError::InferenceFailed(format!("tokenization failed: {e}")))?;
-
-        if tokens.is_empty() {
-            return Err(EngineError::InferenceFailed(
-                "prompt tokenized to empty sequence".into(),
-            ));
-        }
-
+        let tokens = state.formatter.prompt_tokens(&state.model, &request.messages)?;
         let prompt_len = tokens.len();
         let prompt_token_count = prompt_len as u32;
         let context_size = config.context_size as usize;
@@ -1262,21 +1237,7 @@ impl ModelAdapter for LlamaAdapter {
         }
 
         let mut sampler = build_sampler(&state.model, request, config.seed)?;
-        let use_speculative =
-            config.speculative_ngram.unwrap_or(true) && is_pure_greedy_decoding(request);
-        let spec_draft_max = config
-            .speculative_draft_max
-            .unwrap_or(SPEC_MAX_DRAFT)
-            .clamp(1, 16);
-        let mut draft: Vec<LlamaToken> = if use_speculative {
-            Vec::with_capacity(spec_draft_max)
-        } else {
-            Vec::new()
-        };
-        let mut spec_backoff = SpecBackoff::default();
-        let mut spec_steps: usize = 0;
-        let mut spec_proposed: usize = 0;
-        let mut spec_accepted: usize = 0;
+        let mut spec = Speculator::for_model(config);
 
         let LlamaState {
             ctx,
@@ -1284,6 +1245,7 @@ impl ModelAdapter for LlamaAdapter {
             ngram_pool,
             batch,
             batch_capacity,
+            piece_bytes,
             piece_buf,
             model,
             ..
@@ -1292,6 +1254,7 @@ impl ModelAdapter for LlamaAdapter {
 
         let mut emitter = TokenEmitter {
             model,
+            piece_bytes,
             piece_buf,
             decoder: encoding_rs::UTF_8.new_decoder(),
             generated_text: String::with_capacity(max_tokens.min(256).saturating_mul(4)),
@@ -1339,42 +1302,17 @@ impl ModelAdapter for LlamaAdapter {
             }
 
             let remaining = max_tokens - emitter.completion_tokens as usize;
-            draft.clear();
-            if use_speculative && spec_backoff.should_draft() {
-                let max_draft_now = choose_speculative_draft_cap(
-                    spec_draft_max,
+            if let Some(spec) = &mut spec {
+                let limit = choose_speculative_draft_cap(
+                    usize::MAX,
                     remaining,
                     pos,
                     context_size,
                     batch_cap,
                 );
-                if max_draft_now > 0 {
-                    find_ngram_draft_into(
-                        cached_tokens,
-                        pending_token,
-                        SPEC_NGRAM_PRIMARY,
-                        max_draft_now,
-                        &mut draft,
-                    );
-                    if draft.is_empty() {
-                        ngram_pool.lookup_into(
-                            cached_tokens,
-                            pending_token,
-                            max_draft_now,
-                            &mut draft,
-                        );
-                    }
-                    if draft.is_empty() && spec_backoff.allow_fallback_ngram() {
-                        find_ngram_draft_into(
-                            cached_tokens,
-                            pending_token,
-                            SPEC_NGRAM_FALLBACK,
-                            max_draft_now.min(SPEC_FALLBACK_MAX_DRAFT),
-                            &mut draft,
-                        );
-                    }
-                }
+                spec.propose(cached_tokens, pending_token, ngram_pool, limit);
             }
+            let draft: &[LlamaToken] = spec.as_ref().map_or(&[], |s| &s.draft);
 
             batch.clear();
             if let Err(e) = batch.add(pending_token, pos as i32, &[0], true) {
@@ -1425,8 +1363,6 @@ impl ModelAdapter for LlamaAdapter {
             // (so index `0` predicts after `pending_token`, index `j` predicts after
             // `draft[j - 1]`, and index `draft.len()` predicts the bonus token after
             // `draft[draft.len() - 1]`).
-            spec_steps += 1;
-            spec_proposed += draft.len();
             let total_decoded = pos + 1 + draft.len();
             let mut accepted = 0usize;
             let mut next_token: Option<LlamaToken> = None;
@@ -1456,8 +1392,10 @@ impl ModelAdapter for LlamaAdapter {
                 }
             }
 
-            spec_accepted += accepted;
-            spec_backoff.record_step(accepted);
+            let draft_len = draft.len();
+            if let Some(spec) = &mut spec {
+                spec.record(accepted);
+            }
 
             // Truncate any rejected or uncommitted trailing draft tokens so seq 0's KV
             // cache matches `cached_tokens` exactly.
@@ -1491,7 +1429,7 @@ impl ModelAdapter for LlamaAdapter {
 
             let bonus_or_fix = match next_token {
                 Some(v) => v,
-                None => sampler.sample(ctx, draft.len() as i32),
+                None => sampler.sample(ctx, draft_len as i32),
             };
 
             match emitter.emit(bonus_or_fix) {
@@ -1509,22 +1447,12 @@ impl ModelAdapter for LlamaAdapter {
             }
         }
 
-        if use_speculative {
+        if let Some(spec) = &spec {
             let record_start = prompt_len.saturating_sub(NGRAM_POOL_PROMPT_TAIL);
             if record_start < cached_tokens.len() {
                 ngram_pool.record_tokens(&cached_tokens[record_start..]);
             }
-        }
-
-        if spec_steps > 0 {
-            debug!(
-                model_id = %config.id,
-                spec_steps,
-                spec_proposed,
-                spec_accepted,
-                completion_tokens = emitter.completion_tokens,
-                "n-gram speculative decoding summary"
-            );
+            spec.log_summary(&config.id, emitter.completion_tokens);
         }
 
         Ok(GenerationResult {
@@ -1553,11 +1481,13 @@ impl ModelAdapter for LlamaAdapter {
         let context_size = config.context_size.max(1) as usize;
         let LlamaState {
             ctx,
+            ngram_pool,
             batch,
             batch_capacity,
+            piece_bytes,
             piece_buf,
             model,
-            template_mode,
+            formatter,
             ..
         } = state;
         let batch_cap = *batch_capacity;
@@ -1571,6 +1501,8 @@ impl ModelAdapter for LlamaAdapter {
         let mut slot_idle_flags: Vec<bool> = Vec::with_capacity(n_slots);
         let mut slot_lru_ticks: Vec<u64> = Vec::with_capacity(n_slots);
         let mut decode_commits: Vec<(usize, LlamaToken, i32)> = Vec::with_capacity(n_slots);
+        // Set after a failed decode: retry that step without speculative tokens.
+        let mut skip_drafts = false;
         let mut prefill_commits: Vec<(usize, usize, Option<i32>)> = Vec::with_capacity(n_slots);
         let mut sample_targets: Vec<(usize, i32)> = Vec::with_capacity(n_slots);
 
@@ -1667,7 +1599,7 @@ impl ModelAdapter for LlamaAdapter {
                 admit_batch_command(
                     cmd,
                     model,
-                    template_mode,
+                    formatter,
                     ctx,
                     config,
                     context_size,
@@ -1692,23 +1624,50 @@ impl ModelAdapter for LlamaAdapter {
             prefill_commits.clear();
             let mut remaining_budget = batch_cap;
 
-            for (idx, slot) in slots.iter().enumerate() {
+            // Every decoding slot gets its next token before anyone gets a draft.
+            let mut draft_budget = remaining_budget.saturating_sub(n_slots);
+            for (idx, slot) in slots.iter_mut().enumerate() {
                 if remaining_budget == 0 {
                     break;
                 }
-                if let SlotPhase::Decode { pending_token, .. } = &slot.phase
+                if let SlotPhase::Decode { pending_token, req } = &mut slot.phase
                     && slot.outbox.is_empty()
                 {
-                    let pos = slot.tokens.len() as i32;
+                    let pos = slot.tokens.len();
                     let batch_idx = batch.n_tokens();
-                    if let Err(e) = batch.add(*pending_token, pos, &[slot.seq_id], true) {
+                    if let Err(e) = batch.add(*pending_token, pos as i32, &[slot.seq_id], true) {
                         warn!(error = %e, slot = idx, "failed to add decode token to batch");
                         continue;
                     }
                     decode_commits.push((idx, *pending_token, batch_idx));
                     remaining_budget -= 1;
+
+                    let Some(spec) = &mut req.spec else { continue };
+                    spec.draft.clear();
+                    if skip_drafts {
+                        continue;
+                    }
+                    let limit = choose_speculative_draft_cap(
+                        draft_budget,
+                        req.max_tokens - req.completion_tokens as usize,
+                        pos,
+                        context_size,
+                        batch_cap,
+                    );
+                    spec.propose(&slot.tokens, *pending_token, ngram_pool, limit);
+                    for i in 0..spec.draft.len() {
+                        let at = (pos + 1 + i) as i32;
+                        if let Err(e) = batch.add(spec.draft[i], at, &[slot.seq_id], true) {
+                            warn!(error = %e, slot = idx, "failed to add draft token to batch");
+                            spec.draft.truncate(i);
+                            break;
+                        }
+                    }
+                    draft_budget -= spec.draft.len();
+                    remaining_budget -= spec.draft.len();
                 }
             }
+            skip_drafts = false;
 
             for (idx, slot) in slots.iter().enumerate() {
                 let chunk_cap = prefill_chunk_cap(remaining_budget, has_active_decode);
@@ -1751,23 +1710,45 @@ impl ModelAdapter for LlamaAdapter {
                 continue;
             }
 
-            // 4. Execute one batched decode pass. On OOM/KV-full, evict the LRU idle
-            //    slot once and retry; if still failing, fail only the newest active slot.
+            // 4. Execute one batched decode pass. When the KV pool is full, first
+            //    give up speculation for this step, then cached idle slots
+            //    (oldest first), and only then the newest active request.
             if let Err(first_err) = ctx.decode(batch) {
-                warn!(error = %first_err, "batched decode failed; attempting idle slot KV eviction");
-                let idle_victim = slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| matches!(s.phase, SlotPhase::Idle) && !s.tokens.is_empty())
-                    .min_by_key(|(_, s)| s.last_used_tick)
-                    .map(|(idx, _)| idx);
-                let retry_res = if let Some(victim) = idle_victim {
+                let has_drafts = slots.iter().any(|s| {
+                    matches!(&s.phase, SlotPhase::Decode { req, .. }
+                        if req.spec.as_ref().is_some_and(|sp| !sp.draft.is_empty()))
+                });
+                if has_drafts {
+                    debug!(error = %first_err, "batched decode failed; retrying without drafts");
+                    for &(idx, _, _) in &decode_commits {
+                        let slot = &slots[idx];
+                        let _ = ctx.clear_kv_cache_seq(
+                            Some(slot.seq_id as u32),
+                            Some(slot.tokens.len() as u32),
+                            None,
+                        );
+                    }
+                    skip_drafts = true;
+                    continue;
+                }
+                warn!(error = %first_err, "batched decode failed; evicting idle slots from the KV cache");
+                let mut retry_res = Err(first_err);
+                while retry_res.is_err() {
+                    let Some(victim) = slots
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| {
+                            matches!(s.phase, SlotPhase::Idle) && !s.tokens.is_empty()
+                        })
+                        .min_by_key(|(_, s)| s.last_used_tick)
+                        .map(|(idx, _)| idx)
+                    else {
+                        break;
+                    };
                     let _ = ctx.clear_kv_cache_seq(Some(slots[victim].seq_id as u32), None, None);
                     slots[victim].tokens.clear();
-                    ctx.decode(batch)
-                } else {
-                    Err(first_err)
-                };
+                    retry_res = ctx.decode(batch);
+                }
                 if let Err(retry_err) = retry_res {
                     let active_victim = slots
                         .iter()
@@ -1821,77 +1802,69 @@ impl ModelAdapter for LlamaAdapter {
                 }
             }
 
-            // 6. Sample and emit one token per completed output row.
+            // 6. Sample each output row. A slot with a draft keeps going while
+            //    the model agrees with it, so one pass can yield many tokens.
             for &(slot_idx, batch_idx) in &sample_targets {
                 let slot = &mut slots[slot_idx];
-                let SlotPhase::Decode { pending_token, req } = &mut slot.phase else {
-                    continue;
+                let drafted = match &mut slot.phase {
+                    SlotPhase::Decode { req, .. } => {
+                        req.spec.as_mut().map_or_else(Vec::new, |s| std::mem::take(&mut s.draft))
+                    }
+                    _ => continue,
                 };
+                let decoded_len = slot.tokens.len() + drafted.len();
 
-                // Note: `LlamaSampler::sample` already calls `llama_sampler_accept` internally;
-                // do NOT double-call `sampler.accept(token)`.
-                let token = req.sampler.sample(ctx, batch_idx);
-
-                if model.is_eog_token(token) {
-                    slot.finish(FinishReason::Stop, false, tick);
-                    continue;
+                let mut accepted = 0;
+                loop {
+                    let SlotPhase::Decode { req, .. } = &mut slot.phase else {
+                        break;
+                    };
+                    // `sample` also accepts the token into the sampler state.
+                    let token = req.sampler.sample(ctx, batch_idx + accepted as i32);
+                    let agreed = drafted.get(accepted) == Some(&token);
+                    if !slot.emit(token, model, piece_bytes, piece_buf, context_size, tick) {
+                        // Finished here; a matching draft token was still right.
+                        accepted += usize::from(agreed);
+                        break;
+                    }
+                    if !agreed {
+                        if let SlotPhase::Decode { pending_token, .. } = &mut slot.phase {
+                            *pending_token = token;
+                        }
+                        break;
+                    }
+                    slot.tokens.push(token);
+                    accepted += 1;
                 }
 
-                let mut hit_stop = false;
-                let mut client_canceled = false;
-                match model.token_to_piece_bytes(token, PIECE_BYTES_INIT, false, None) {
-                    Ok(bytes) => {
-                        piece_buf.clear();
-                        piece_buf.reserve(bytes.len());
-                        let (_res, _read, _had_errors) =
-                            req.decoder.decode_to_string(&bytes, piece_buf, false);
-                        let piece = piece_buf.as_str();
-                        req.generated_text.push_str(piece);
+                // Drop rejected draft tokens so the KV cache matches `tokens`.
+                if slot.tokens.len() < decoded_len {
+                    let keep = slot.tokens.len() as u32;
+                    if !matches!(
+                        ctx.clear_kv_cache_seq(Some(slot.seq_id as u32), Some(keep), None),
+                        Ok(true)
+                    ) {
+                        let _ = ctx.clear_kv_cache_seq(Some(slot.seq_id as u32), None, None);
+                        slot.tokens.clear();
+                        slot.fail(EngineError::InferenceFailed(
+                            "this model cannot roll back rejected speculative tokens; set speculative_ngram = false".into(),
+                        ));
+                    }
+                }
 
-                        if !req.stop.is_empty()
-                            && let Some(stop_seq) =
-                                check_stop_sequences(&req.generated_text, &req.stop)
-                        {
-                            req.generated_text
-                                .truncate(req.generated_text.len() - stop_seq.len());
-                            req.completion_tokens += 1;
-                            hit_stop = true;
-                        } else {
-                            req.completion_tokens += 1;
-                            if let SlotResponder::Stream {
-                                id,
-                                created,
-                                model: model_id,
-                                chunks,
-                                ..
-                            } = &req.responder
-                            {
-                                if chunks.is_closed() {
-                                    client_canceled = true;
-                                } else {
-                                    slot.outbox.push_back(batch_token_chunk(
-                                        id, *created, model_id, piece,
-                                    ));
-                                }
-                            }
+                match &mut slot.phase {
+                    SlotPhase::Decode { req, .. } => {
+                        if let Some(spec) = &mut req.spec {
+                            spec.draft = drafted;
+                            spec.record(accepted);
                         }
                     }
-                    Err(e) => {
-                        warn!(error = %e, slot = slot_idx, "failed to decode token, skipping");
-                        req.completion_tokens += 1;
+                    // Just finished: let later requests draft from this one.
+                    _ if slot.tokens.len() > slot.prompt_len => {
+                        let from = slot.prompt_len.saturating_sub(NGRAM_POOL_PROMPT_TAIL);
+                        ngram_pool.record_tokens(&slot.tokens[from..]);
                     }
-                }
-
-                if client_canceled {
-                    slot.cancel();
-                } else if hit_stop {
-                    slot.finish(FinishReason::Stop, false, tick);
-                } else if (req.completion_tokens as usize) >= req.max_tokens
-                    || slot.tokens.len() >= context_size
-                {
-                    slot.finish(FinishReason::Length, false, tick);
-                } else {
-                    *pending_token = token;
+                    _ => {}
                 }
             }
         }
@@ -1948,6 +1921,7 @@ struct SlotRequestState {
     decoder: encoding_rs::Decoder,
     generated_text: String,
     completion_tokens: u32,
+    spec: Option<Speculator>,
     admitted_tick: u64,
     responder: SlotResponder,
 }
@@ -1971,7 +1945,10 @@ enum SlotPhase {
 
 struct BatchSlot {
     seq_id: i32,
+    /// Tokens whose KV entries are resident for this sequence.
     tokens: Vec<LlamaToken>,
+    /// How many of `tokens` belong to the prompt of the last request.
+    prompt_len: usize,
     last_used_tick: u64,
     outbox: VecDeque<ChatCompletionChunk>,
     phase: SlotPhase,
@@ -1982,6 +1959,7 @@ impl BatchSlot {
         Self {
             seq_id,
             tokens: Vec::new(),
+            prompt_len: 0,
             last_used_tick: 0,
             outbox: VecDeque::new(),
             phase: SlotPhase::Idle,
@@ -2029,6 +2007,58 @@ impl BatchSlot {
                 let _ = done.send(Ok(()));
             }
         }
+    }
+
+    /// Append one generated token to the reply. Returns `false` once the
+    /// request has ended (end of text, stop sequence, length, client gone).
+    fn emit(
+        &mut self,
+        token: LlamaToken,
+        model: &LlamaModel,
+        piece_bytes: &mut Vec<u8>,
+        piece_buf: &mut String,
+        context_size: usize,
+        tick: u64,
+    ) -> bool {
+        let SlotPhase::Decode { req, .. } = &mut self.phase else {
+            return false;
+        };
+        if model.vocab().is_eog(token) {
+            self.finish(FinishReason::Stop, false, tick);
+            return false;
+        }
+        decode_piece(model, token, &mut req.decoder, piece_bytes, piece_buf);
+        req.generated_text.push_str(piece_buf);
+        req.completion_tokens += 1;
+
+        if !req.stop.is_empty()
+            && let Some(stop_seq) = check_stop_sequences(&req.generated_text, &req.stop)
+        {
+            let keep = req.generated_text.len() - stop_seq.len();
+            req.generated_text.truncate(keep);
+            self.finish(FinishReason::Stop, false, tick);
+            return false;
+        }
+        if let SlotResponder::Stream {
+            id,
+            created,
+            model: model_id,
+            chunks,
+            ..
+        } = &req.responder
+        {
+            if chunks.is_closed() {
+                self.cancel();
+                return false;
+            }
+            self.outbox
+                .push_back(batch_token_chunk(id, *created, model_id, piece_buf));
+        }
+        if req.completion_tokens as usize >= req.max_tokens || self.tokens.len() >= context_size {
+            self.finish(FinishReason::Length, false, tick);
+            return false;
+        }
+        true
     }
 
     fn cancel(&mut self) {
@@ -2137,7 +2167,7 @@ impl BatchSlot {
 fn admit_batch_command(
     cmd: WorkerCommand,
     model: &LlamaModel,
-    template_mode: &mut TemplateMode,
+    formatter: &PromptFormatter,
     ctx: &mut LlamaContext<'static>,
     config: &ModelConfig,
     context_size: usize,
@@ -2183,32 +2213,13 @@ fn admit_batch_command(
         }
     };
 
-    let prompt_str = match format_prompt(model, template_mode, &request.messages) {
-        Ok(s) => s,
+    let tokens = match formatter.prompt_tokens(model, &request.messages) {
+        Ok(t) => t,
         Err(e) => {
             fail_early(e, unary_ack, stream_pair);
             return;
         }
     };
-    let tokens = match model.str_to_token(&prompt_str, AddBos::Never) {
-        Ok(t) => t,
-        Err(e) => {
-            fail_early(
-                EngineError::InferenceFailed(format!("tokenization failed: {e}")),
-                unary_ack,
-                stream_pair,
-            );
-            return;
-        }
-    };
-    if tokens.is_empty() {
-        fail_early(
-            EngineError::InferenceFailed("prompt tokenized to empty sequence".into()),
-            unary_ack,
-            stream_pair,
-        );
-        return;
-    }
     if tokens.len() > context_size {
         fail_early(
             EngineError::ContextLengthExceeded {
@@ -2344,6 +2355,7 @@ fn admit_batch_command(
 
     let dst = &mut slots[plan.dst_slot];
     dst.last_used_tick = tick;
+    dst.prompt_len = prompt_len;
     dst.outbox.clear();
 
     let responder = if let Some((chunks, done)) = stream_pair {
@@ -2389,6 +2401,7 @@ fn admit_batch_command(
             decoder: encoding_rs::UTF_8.new_decoder(),
             generated_text: String::with_capacity(max_tokens.min(256).saturating_mul(4)),
             completion_tokens: 0,
+            spec: Speculator::for_model(config),
             admitted_tick: tick,
             responder,
         }),
@@ -2406,6 +2419,7 @@ enum EmitOutcome {
 
 struct TokenEmitter<'a, 'b> {
     model: &'a LlamaModel,
+    piece_bytes: &'a mut Vec<u8>,
     piece_buf: &'a mut String,
     decoder: encoding_rs::Decoder,
     generated_text: String,
@@ -2416,46 +2430,31 @@ struct TokenEmitter<'a, 'b> {
 
 impl TokenEmitter<'_, '_> {
     fn emit(&mut self, token: LlamaToken) -> EmitOutcome {
-        if self.model.is_eog_token(token) {
+        if self.model.vocab().is_eog(token) {
             return EmitOutcome::Stop(FinishReason::Stop);
         }
 
-        match self
-            .model
-            .token_to_piece_bytes(token, PIECE_BYTES_INIT, false, None)
+        decode_piece(
+            self.model,
+            token,
+            &mut self.decoder,
+            self.piece_bytes,
+            self.piece_buf,
+        );
+        let piece = self.piece_buf.as_str();
+        self.generated_text.push_str(piece);
+        self.completion_tokens += 1;
+
+        if !self.stop_sequences.is_empty()
+            && let Some(stop_seq) = check_stop_sequences(&self.generated_text, self.stop_sequences)
         {
-            Ok(bytes) => {
-                self.piece_buf.clear();
-                self.piece_buf.reserve(bytes.len());
-                let (_res, _read, _had_errors) =
-                    self.decoder
-                        .decode_to_string(&bytes, self.piece_buf, false);
-                let piece = self.piece_buf.as_str();
-                self.generated_text.push_str(piece);
+            self.generated_text
+                .truncate(self.generated_text.len() - stop_seq.len());
+            return EmitOutcome::Stop(FinishReason::Stop);
+        }
 
-                if !self.stop_sequences.is_empty()
-                    && let Some(stop_seq) =
-                        check_stop_sequences(&self.generated_text, self.stop_sequences)
-                {
-                    self.generated_text
-                        .truncate(self.generated_text.len() - stop_seq.len());
-                    self.completion_tokens += 1;
-                    return EmitOutcome::Stop(FinishReason::Stop);
-                }
-
-                self.completion_tokens += 1;
-
-                if matches!(
-                    (self.on_event)(GenerationEvent::Token { text: piece }),
-                    ControlFlow::Break(())
-                ) {
-                    return EmitOutcome::Canceled;
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to decode token, skipping");
-                self.completion_tokens += 1;
-            }
+        if (self.on_event)(GenerationEvent::Token { text: piece }).is_break() {
+            return EmitOutcome::Canceled;
         }
 
         EmitOutcome::Continue
@@ -2873,23 +2872,6 @@ mod perf_helper_tests {
         assert!(schema_gbnf.contains("age"));
     }
 
-    fn base_req() -> ChatCompletionRequest {
-        ChatCompletionRequest {
-            model: "test".into(),
-            messages: vec![],
-            stream: false,
-            temperature: 0.0,
-            top_p: 0.9,
-            max_tokens: 16,
-            stop: Vec::new(),
-            seed: None,
-            response_format: None,
-            top_k: None,
-            min_p: None,
-            repeat_penalty: None,
-        }
-    }
-
     #[test]
     fn find_ngram_draft_handles_empty_short_zero_and_no_match() {
         assert_eq!(find_ngram_draft(&toks(&[]), 3, 4), toks(&[]));
@@ -2929,6 +2911,52 @@ mod perf_helper_tests {
     }
 
     #[test]
+    fn find_ngram_draft_follows_the_longest_matching_context() {
+        // `1 2 3` occurs twice. The older copy shares more context (`9 8`), so
+        // it wins over the more recent one.
+        let history = toks(&[9, 8, 1, 2, 3, 50, 51, 7, 7, 1, 2, 3, 60, 61, 9, 8, 1, 2, 3]);
+        assert_eq!(find_ngram_draft(&history, 3, 2), toks(&[50, 51]));
+    }
+
+    fn speculator(max: Option<usize>, enabled: Option<bool>) -> Option<Speculator> {
+        let mut cfg: ModelConfig =
+            toml::from_str("id = \"m\"\nbackend = \"local\"").unwrap();
+        cfg.speculative_draft_max = max;
+        cfg.speculative_ngram = enabled;
+        Speculator::for_model(&cfg)
+    }
+
+    #[test]
+    fn draft_length_grows_on_full_accepts_and_drops_on_a_miss() {
+        let pool = NgramPool::new(0);
+        // 0..200, then 0 1 2 again: the continuation is long and unambiguous.
+        let ids: Vec<i32> = (0..200).chain(0..4).collect();
+        let history = toks(&ids[..ids.len() - 1]);
+        let mut s = speculator(None, None).unwrap();
+        let mut lens = vec![];
+        for _ in 0..4 {
+            s.propose(&history, LlamaToken(3), &pool, usize::MAX);
+            lens.push(s.draft.len());
+            s.record(s.draft.len());
+        }
+        assert_eq!(lens, [6, 12, 24, 32]);
+        assert_eq!(s.draft[0], LlamaToken(4));
+        s.record(9);
+        s.propose(&history, LlamaToken(3), &pool, usize::MAX);
+        assert_eq!(s.draft.len(), 10);
+        s.propose(&history, LlamaToken(3), &pool, 2);
+        assert_eq!(s.draft.len(), 2, "the caller's limit always holds");
+        s.propose(&history, LlamaToken(3), &pool, 0);
+        assert!(s.draft.is_empty());
+    }
+
+    #[test]
+    fn speculation_follows_config() {
+        assert!(speculator(None, Some(false)).is_none());
+        assert_eq!(speculator(Some(2), None).unwrap().cap, 2);
+    }
+
+    #[test]
     fn count_accepted_draft_cases() {
         assert_eq!(count_accepted_draft(&toks(&[]), &toks(&[])), 0);
         assert_eq!(count_accepted_draft(&toks(&[1, 2, 3]), &toks(&[1, 2, 3])), 3);
@@ -2936,30 +2964,6 @@ mod perf_helper_tests {
         assert_eq!(count_accepted_draft(&toks(&[1, 2, 3]), &toks(&[9, 2, 3])), 0);
         assert_eq!(count_accepted_draft(&toks(&[1, 2]), &toks(&[1, 2, 3, 4])), 2);
         assert_eq!(count_accepted_draft(&toks(&[1, 2, 3, 4]), &toks(&[1, 2])), 2);
-    }
-
-    #[test]
-    fn is_pure_greedy_decoding_gates_correctly() {
-        let mut req = base_req();
-        assert!(is_pure_greedy_decoding(&req));
-
-        req.response_format = Some(ResponseFormat::Text);
-        req.repeat_penalty = Some(1.0);
-        assert!(is_pure_greedy_decoding(&req));
-
-        req.temperature = 0.7;
-        assert!(!is_pure_greedy_decoding(&req));
-
-        req.temperature = f32::NAN;
-        assert!(!is_pure_greedy_decoding(&req));
-
-        req.temperature = 0.0;
-        req.response_format = Some(ResponseFormat::JsonObject);
-        assert!(!is_pure_greedy_decoding(&req));
-
-        req.response_format = None;
-        req.repeat_penalty = Some(1.1);
-        assert!(!is_pure_greedy_decoding(&req));
     }
 
     #[test]
