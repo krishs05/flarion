@@ -81,6 +81,9 @@ fn dispatch<M: ModelAdapter>(
             DispatchOutcome::Continue
         }
         WorkerCommand::Chat { request, ack } => {
+            if ack.is_closed() {
+                return DispatchOutcome::Continue;
+            }
             let result = handle_chat(adapter, config, request);
             let _ = ack.send(result);
             DispatchOutcome::Continue
@@ -90,6 +93,10 @@ fn dispatch<M: ModelAdapter>(
             chunks,
             done,
         } => {
+            if chunks.is_closed() {
+                let _ = done.send(Ok(()));
+                return DispatchOutcome::Continue;
+            }
             let result = handle_chat_stream(adapter, config, request, &chunks);
             let _ = done.send(result);
             DispatchOutcome::Continue
@@ -101,6 +108,31 @@ fn dispatch<M: ModelAdapter>(
     }
 }
 
+const CHUNK_OBJECT: &str = "chat.completion.chunk";
+
+fn build_token_chunk(id: &str, created: i64, model: &str, text: &str) -> ChatCompletionChunk {
+    // Note: ChatCompletionChunk fields are owned Strings/Vecs in src/api/types.rs,
+    // so each emitted token chunk allocates id/object/model/content/choices once.
+    // Switching those fields to Arc<str>/Cow<'static, str> in api/types.rs would
+    // eliminate the 3 invariant metadata allocations per token.
+    ChatCompletionChunk {
+        id: id.to_owned(),
+        object: CHUNK_OBJECT.to_owned(),
+        created,
+        model: model.to_owned(),
+        choices: vec![ChatCompletionChunkChoice {
+            index: 0,
+            delta: ChatDelta {
+                role: None,
+                content: Some(text.to_owned()),
+            },
+            finish_reason: None,
+        }],
+    }
+}
+
+/// Non-streaming chat handler. Selected by `WorkerCommand::Chat` (distinct
+/// from `request.stream`, which the API layer inspects when choosing commands).
 fn handle_chat<M: ModelAdapter>(
     adapter: &mut M,
     config: &ModelConfig,
@@ -125,7 +157,7 @@ fn handle_chat<M: ModelAdapter>(
                 role: "assistant".into(),
                 content: result.text,
             },
-            finish_reason: result.finish_reason.as_str().to_string(),
+            finish_reason: result.finish_reason.as_str().to_owned(),
         }],
         usage: Usage {
             prompt_tokens: result.prompt_tokens,
@@ -135,12 +167,19 @@ fn handle_chat<M: ModelAdapter>(
     })
 }
 
+/// Streaming chat handler. Selected by `WorkerCommand::ChatStream` (distinct
+/// from `request.stream`, which the API layer inspects when choosing commands).
 fn handle_chat_stream<M: ModelAdapter>(
     adapter: &mut M,
     config: &ModelConfig,
     mut request: ChatCompletionRequest,
     chunks: &tokio::sync::mpsc::Sender<ChatCompletionChunk>,
 ) -> Result<(), EngineError> {
+    // Client already gone → avoid generating id/timestamp or allocating chunks.
+    if chunks.is_closed() {
+        return Ok(());
+    }
+
     let id = completion_id();
     let created = unix_timestamp();
     let model_id = std::mem::take(&mut request.model);
@@ -148,7 +187,7 @@ fn handle_chat_stream<M: ModelAdapter>(
     // Opening chunk announces the assistant role, matching OpenAI's contract.
     let role_chunk = ChatCompletionChunk {
         id: id.clone(),
-        object: "chat.completion.chunk".into(),
+        object: CHUNK_OBJECT.to_owned(),
         created,
         model: model_id.clone(),
         choices: vec![ChatCompletionChunkChoice {
@@ -160,30 +199,20 @@ fn handle_chat_stream<M: ModelAdapter>(
             finish_reason: None,
         }],
     };
-    // Client already gone → treat as canceled, not an error.
     if chunks.blocking_send(role_chunk).is_err() {
         return Ok(());
     }
 
-    let id_for_cb = id.clone();
-    let model_for_cb = model_id.clone();
-
+    // Borrow `id` and `model_id` inside the closure so we don't allocate extra
+    // upfront clones just to satisfy the final chunk after `generate` returns.
     let result = adapter.generate(&request, config, &mut |event: GenerationEvent<'_>| {
+        // Check cancellation before allocating the chunk and its owned strings.
+        if chunks.is_closed() {
+            return ControlFlow::Break(());
+        }
+
         let GenerationEvent::Token { text } = event;
-        let chunk = ChatCompletionChunk {
-            id: id_for_cb.clone(),
-            object: "chat.completion.chunk".into(),
-            created,
-            model: model_for_cb.clone(),
-            choices: vec![ChatCompletionChunkChoice {
-                index: 0,
-                delta: ChatDelta {
-                    role: None,
-                    content: Some(text.to_string()),
-                },
-                finish_reason: None,
-            }],
-        };
+        let chunk = build_token_chunk(&id, created, &model_id, text);
 
         // Try a non-blocking send first; only fall back to blocking_send when
         // the channel is full (backpressure). A closed channel means the
@@ -205,11 +234,11 @@ fn handle_chat_stream<M: ModelAdapter>(
     })?;
 
     // Emit a final chunk carrying finish_reason only when we actually
-    // finished generating (canceled streams don't get a trailer).
-    if !result.canceled {
+    // finished generating and the client is still connected.
+    if !result.canceled && !chunks.is_closed() {
         let final_chunk = ChatCompletionChunk {
             id,
-            object: "chat.completion.chunk".into(),
+            object: CHUNK_OBJECT.to_owned(),
             created,
             model: model_id,
             choices: vec![ChatCompletionChunkChoice {
@@ -218,7 +247,7 @@ fn handle_chat_stream<M: ModelAdapter>(
                     role: None,
                     content: None,
                 },
-                finish_reason: Some(result.finish_reason.as_str().into()),
+                finish_reason: Some(result.finish_reason.as_str().to_owned()),
             }],
         };
         let _ = chunks.blocking_send(final_chunk);
@@ -275,6 +304,20 @@ mod tests {
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         }
     }
 
@@ -657,5 +700,111 @@ mod tests {
 
         handle.join().unwrap();
         assert!(poisoned.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn worker_chat_skips_generation_when_ack_dropped() {
+        let adapter = ScriptedAdapter::new(vec![
+            ScriptStep::Token("unused".into()),
+            ScriptStep::Eog,
+        ]);
+        let sampled_counter = adapter.sampled.clone();
+        let (cmd_tx, _poisoned, handle) = spawn_worker(adapter);
+
+        let (load_tx, load_rx) = oneshot::channel();
+        cmd_tx.send(load_cmd(load_tx)).await.unwrap();
+        load_rx.await.unwrap().unwrap();
+
+        let (chat_tx, chat_rx) = oneshot::channel();
+        drop(chat_rx);
+        let request = crate::api::types::ChatCompletionRequest {
+            model: "test-model".into(),
+            messages: vec![crate::api::types::ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            stream: false,
+            temperature: 0.7,
+            top_p: 0.9,
+            max_tokens: 16,
+            stop: Vec::new(),
+            seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
+        };
+        cmd_tx
+            .send(WorkerCommand::Chat {
+                request,
+                ack: chat_tx,
+            })
+            .await
+            .unwrap();
+
+        let (sd_tx, sd_rx) = oneshot::channel();
+        cmd_tx
+            .send(WorkerCommand::Shutdown { ack: sd_tx })
+            .await
+            .unwrap();
+        sd_rx.await.unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(sampled_counter.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn worker_chat_stream_skips_generation_when_chunks_closed() {
+        let adapter = ScriptedAdapter::new(vec![
+            ScriptStep::Token("unused".into()),
+            ScriptStep::Eog,
+        ]);
+        let sampled_counter = adapter.sampled.clone();
+        let (cmd_tx, _poisoned, handle) = spawn_worker(adapter);
+
+        let (load_tx, load_rx) = oneshot::channel();
+        cmd_tx.send(load_cmd(load_tx)).await.unwrap();
+        load_rx.await.unwrap().unwrap();
+
+        let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(4);
+        drop(chunk_rx);
+        let (done_tx, done_rx) = oneshot::channel();
+        let request = crate::api::types::ChatCompletionRequest {
+            model: "test-model".into(),
+            messages: vec![crate::api::types::ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            stream: true,
+            temperature: 0.7,
+            top_p: 0.9,
+            max_tokens: 16,
+            stop: Vec::new(),
+            seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
+        };
+        cmd_tx
+            .send(WorkerCommand::ChatStream {
+                request,
+                chunks: chunk_tx,
+                done: done_tx,
+            })
+            .await
+            .unwrap();
+
+        assert!(done_rx.await.unwrap().is_ok());
+
+        let (sd_tx, sd_rx) = oneshot::channel();
+        cmd_tx
+            .send(WorkerCommand::Shutdown { ack: sd_tx })
+            .await
+            .unwrap();
+        sd_rx.await.unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(sampled_counter.load(Ordering::SeqCst), 0);
     }
 }

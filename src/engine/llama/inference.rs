@@ -8,7 +8,7 @@ use tracing::{debug, info, warn};
 
 use llama_cpp_2::LlamaStateSeqFlags;
 use llama_cpp_2::context::LlamaContext;
-use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
+use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams, RopeScalingType};
 use llama_cpp_2::llama_backend::LlamaBackend as LlamaCppBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
@@ -18,7 +18,7 @@ use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
 use crate::api::types::{ChatCompletionRequest, ChatMessage, ResponseFormat};
-use crate::config::{KvCacheQuant, ModelConfig};
+use crate::config::{FlashAttnMode, KvCacheQuant, ModelConfig, RopeScalingMode};
 use crate::error::EngineError;
 
 const DEFAULT_BATCH_SIZE: usize = 2048;
@@ -30,6 +30,16 @@ const MIN_SNAPSHOT_TOKENS: usize = 32;
 const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
 /// Initial buffer size passed to `token_to_piece_bytes` (avoids retries for 9..=32B tokens).
 const PIECE_BYTES_INIT: usize = 32;
+/// Primary n-gram length for lossless greedy prompt-lookup speculative decoding.
+const SPEC_NGRAM_PRIMARY: usize = 4;
+/// Shorter fallback n-gram length when no primary match exists.
+const SPEC_NGRAM_FALLBACK: usize = 3;
+/// Maximum draft tokens verified in one batch alongside the pending token.
+const SPEC_MAX_DRAFT: usize = 6;
+/// Shorter draft cap for fallback 3-gram matches to limit wasted verify compute.
+const SPEC_FALLBACK_MAX_DRAFT: usize = 3;
+/// Bound backward history scan so prompt lookup stays fast on very long contexts.
+const NGRAM_SEARCH_WINDOW: usize = 8192;
 
 pub(super) fn kv_cache_quant_to_llama(q: KvCacheQuant) -> KvCacheType {
     match q {
@@ -40,6 +50,17 @@ pub(super) fn kv_cache_quant_to_llama(q: KvCacheQuant) -> KvCacheType {
         KvCacheQuant::Q5_0 => KvCacheType::Q5_0,
         KvCacheQuant::Q4_1 => KvCacheType::Q4_1,
         KvCacheQuant::Q4_0 => KvCacheType::Q4_0,
+        KvCacheQuant::Iq4Nl => KvCacheType::IQ4_NL,
+        KvCacheQuant::Q4K => KvCacheType::Q4_K,
+        KvCacheQuant::Q5K => KvCacheType::Q5_K,
+    }
+}
+
+pub(super) fn rope_scaling_to_llama(mode: RopeScalingMode) -> RopeScalingType {
+    match mode {
+        RopeScalingMode::None => RopeScalingType::None,
+        RopeScalingMode::Linear => RopeScalingType::Linear,
+        RopeScalingMode::Yarn => RopeScalingType::Yarn,
     }
 }
 
@@ -185,6 +206,151 @@ pub(super) fn chunk_ranges(len: usize, chunk_size: usize) -> Vec<(usize, usize)>
         start = end;
     }
     ranges
+}
+
+/// Returns `true` only when sampling is completely stateless pure greedy argmax
+/// (no grammar constraints and no repeat penalty), so batched prompt-lookup
+/// speculative verification is mathematically equivalent to sequential decode.
+pub(super) fn is_pure_greedy_decoding(request: &ChatCompletionRequest) -> bool {
+    let has_grammar = !matches!(request.response_format, None | Some(ResponseFormat::Text));
+    let has_repeat_penalty = request
+        .repeat_penalty
+        .is_some_and(|penalty| (penalty - 1.0).abs() > f32::EPSILON);
+    request.temperature <= 0.0 && !has_grammar && !has_repeat_penalty
+}
+
+/// Compute the maximum draft token count that fits inside `configured_max_draft`,
+/// remaining `max_tokens` (leaving room for the bonus token predicted after the
+/// last accepted draft), context window (`pos + draft < context_size`), and
+/// `batch_capacity` (`1 + draft`).
+pub(super) fn choose_speculative_draft_cap(
+    configured_max_draft: usize,
+    remaining_tokens: usize,
+    pos: usize,
+    context_size: usize,
+    batch_capacity: usize,
+) -> usize {
+    configured_max_draft
+        .min(remaining_tokens.saturating_sub(1))
+        .min(context_size.saturating_sub(pos.saturating_add(1)))
+        .min(batch_capacity.saturating_sub(1))
+}
+
+/// Adaptive cooldown controller for n-gram speculative decoding.
+///
+/// Low-hit prose can pay CPU verify overhead on spurious matches. After
+/// consecutive zero-accept steps, `SpecBackoff` disables the noisier 3-gram
+/// fallback immediately and enters an exponential cooldown (`4 -> 8 -> 16`
+/// steps) starting on the second consecutive miss. Any accepted draft token
+/// resets both miss count and cooldown immediately.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct SpecBackoff {
+    consecutive_misses: u32,
+    cooldown_remaining: u32,
+}
+
+impl SpecBackoff {
+    const MIN_COOLDOWN_STEPS: u32 = 4;
+    const MAX_COOLDOWN_STEPS: u32 = 16;
+
+    /// Returns `true` if speculative drafting should be attempted on this step.
+    /// When cooling down, decrements the remaining cooldown counter by 1.
+    pub(super) fn should_draft(&mut self) -> bool {
+        if self.cooldown_remaining > 0 {
+            self.cooldown_remaining -= 1;
+            return false;
+        }
+        true
+    }
+
+    /// Allow the shorter 3-gram fallback only when there are no recent misses.
+    pub(super) fn allow_fallback_ngram(&self) -> bool {
+        self.consecutive_misses == 0
+    }
+
+    /// Record the number of accepted draft tokens from a speculative verify step.
+    pub(super) fn record_step(&mut self, accepted: usize) {
+        if accepted > 0 {
+            self.consecutive_misses = 0;
+            self.cooldown_remaining = 0;
+            return;
+        }
+        self.consecutive_misses = self.consecutive_misses.saturating_add(1);
+        if self.consecutive_misses >= 2 {
+            // 2 misses -> 4 steps, 3 misses -> 8 steps, 4+ misses -> 16 steps (capped).
+            let shift = (self.consecutive_misses - 2).min(2);
+            self.cooldown_remaining =
+                (Self::MIN_COOLDOWN_STEPS << shift).min(Self::MAX_COOLDOWN_STEPS);
+        }
+    }
+}
+
+/// Search `history` for the most recent earlier occurrence of its trailing
+/// `n`-token n-gram and return up to `max_draft` tokens that immediately followed it.
+#[cfg(test)]
+pub(super) fn find_ngram_draft(
+    history: &[LlamaToken],
+    n: usize,
+    max_draft: usize,
+) -> Vec<LlamaToken> {
+    let mut out = Vec::new();
+    if let Some((&tail, prefix)) = history.split_last() {
+        find_ngram_draft_into(prefix, tail, n, max_draft, &mut out);
+    }
+    out
+}
+
+/// Zero-allocation variant searching logical sequence `[prefix..., tail]` without
+/// copying `prefix`, writing up to `max_draft` proposed tokens into `out`.
+pub(super) fn find_ngram_draft_into(
+    prefix: &[LlamaToken],
+    tail: LlamaToken,
+    n: usize,
+    max_draft: usize,
+    out: &mut Vec<LlamaToken>,
+) {
+    out.clear();
+    if n == 0 || max_draft == 0 {
+        return;
+    }
+    let total_len = prefix.len() + 1;
+    if total_len <= n {
+        return;
+    }
+    let tail_prefix_len = n - 1;
+    let needle_prefix = &prefix[prefix.len() - tail_prefix_len..];
+    // Require `start + n < total_len` (`start + n <= prefix.len()`) so at least
+    // one token follows the matched n-gram.
+    let max_start_exclusive = total_len - n;
+    let min_start = max_start_exclusive.saturating_sub(NGRAM_SEARCH_WINDOW);
+    for start in (min_start..max_start_exclusive).rev() {
+        if prefix[start + tail_prefix_len] == tail
+            && &prefix[start..start + tail_prefix_len] == needle_prefix
+        {
+            let follow_start = start + n;
+            let follow_end = (follow_start + max_draft).min(total_len);
+            out.reserve(follow_end - follow_start);
+            for idx in follow_start..follow_end {
+                let tok = if idx < prefix.len() {
+                    prefix[idx]
+                } else {
+                    tail
+                };
+                out.push(tok);
+            }
+            return;
+        }
+    }
+}
+
+/// Count leading drafted tokens matching the verifier's greedy predictions.
+#[cfg(test)]
+pub(super) fn count_accepted_draft(draft: &[LlamaToken], verified: &[LlamaToken]) -> usize {
+    draft
+        .iter()
+        .zip(verified.iter())
+        .take_while(|(d, v)| d == v)
+        .count()
 }
 
 /// Format chat messages into a prompt using the cached `TemplateMode`.
@@ -592,6 +758,15 @@ impl ModelAdapter for LlamaAdapter {
             })?;
         }
 
+        let mut params = std::pin::pin!(params);
+        if config.cpu_moe == Some(true) {
+            params.as_mut().add_cpu_moe_override();
+            info!(
+                model_id = %config.id,
+                "enabled CPU MoE expert tensor offload override"
+            );
+        }
+
         let model = Box::new(
             LlamaModel::load_from_file(backend, path, &params)
                 .map_err(|e| EngineError::ModelLoadFailed(format!("failed to load model: {e}")))?,
@@ -614,6 +789,12 @@ impl ModelAdapter for LlamaAdapter {
             .prefix_cache_slots
             .unwrap_or(DEFAULT_PREFIX_CACHE_SLOTS);
 
+        // Note: intentionally leave `defrag_thold` unset (marked `[DEPRECATED]` in
+        // llama.h and unread in llama-context.cpp / llama-kv-cache.cpp in 0.1.143)
+        // and leave `swa_full` at its default (`true`) unless explicitly overridden:
+        // non-SWA models (e.g. Qwen2.5) ignore it completely, while `swa_full(false)`
+        // purges older SWA positions past `n_swa` and can break prefix-cache reuse /
+        // LRU snapshots on SWA models (Gemma/Mistral).
         let mut ctx_params = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(config.context_size))
             .with_n_batch(n_batch)
@@ -626,6 +807,53 @@ impl ModelAdapter for LlamaAdapter {
         }
         if let Some(qv) = config.kv_cache_type_v {
             ctx_params = ctx_params.with_type_v(kv_cache_quant_to_llama(qv));
+        }
+        if let Some(swa_full) = config.swa_full {
+            if !swa_full && prefix_cache_slots > 0 {
+                warn!(
+                    model_id = %config.id,
+                    prefix_cache_slots,
+                    "swa_full=false may break prefix-cache reuse/snapshots past n_swa on sliding-window models"
+                );
+            }
+            ctx_params = ctx_params.with_swa_full(swa_full);
+        }
+        // `LlamaContextParams::with_flash_attention_policy` requires
+        // `llama_cpp_sys_2::llama_flash_attn_type`, which is not re-exported by
+        // `llama-cpp-2` (and `llama-cpp-sys-2` is not a direct dependency). Leave
+        // llama.cpp at its default `AUTO` policy and warn if explicitly overridden.
+        if let Some(fa) = config.flash_attn
+            && fa != FlashAttnMode::Auto
+        {
+            warn!(
+                model_id = %config.id,
+                flash_attn = ?fa,
+                "flash_attn override unavailable without llama-cpp-sys-2 direct dependency; using llama.cpp default AUTO"
+            );
+        }
+        if let Some(mode) = config.rope_scaling_type {
+            ctx_params = ctx_params.with_rope_scaling_type(rope_scaling_to_llama(mode));
+        }
+        if let Some(base) = config.rope_freq_base {
+            ctx_params = ctx_params.with_rope_freq_base(base);
+        }
+        if let Some(scale) = config.rope_freq_scale {
+            ctx_params = ctx_params.with_rope_freq_scale(scale);
+        }
+        if let Some(v) = config.yarn_ext_factor {
+            ctx_params = ctx_params.with_yarn_ext_factor(v);
+        }
+        if let Some(v) = config.yarn_attn_factor {
+            ctx_params = ctx_params.with_yarn_attn_factor(v);
+        }
+        if let Some(v) = config.yarn_beta_fast {
+            ctx_params = ctx_params.with_yarn_beta_fast(v);
+        }
+        if let Some(v) = config.yarn_beta_slow {
+            ctx_params = ctx_params.with_yarn_beta_slow(v);
+        }
+        if let Some(v) = config.yarn_orig_ctx {
+            ctx_params = ctx_params.with_yarn_orig_ctx(v);
         }
 
         // SAFETY: `model` is heap-allocated in a `Box` whose address never moves
@@ -806,98 +1034,337 @@ impl ModelAdapter for LlamaAdapter {
         // Sync cached token history with the exact tokens now resident in seq 0.
         state.cached_tokens.extend_from_slice(suffix);
 
-        let mut sampler = build_sampler(&state.model, request, config.seed)?;
+        if max_tokens == 0 {
+            return Ok(GenerationResult {
+                text: String::new(),
+                prompt_tokens: prompt_token_count,
+                completion_tokens: 0,
+                finish_reason: FinishReason::Length,
+                canceled: false,
+            });
+        }
 
-        let mut generated_text = String::new();
-        let mut completion_tokens: u32 = 0;
+        let mut sampler = build_sampler(&state.model, request, config.seed)?;
+        let use_speculative =
+            config.speculative_ngram.unwrap_or(true) && is_pure_greedy_decoding(request);
+        let spec_draft_max = config
+            .speculative_draft_max
+            .unwrap_or(SPEC_MAX_DRAFT)
+            .clamp(1, 16);
+        let mut draft: Vec<LlamaToken> = if use_speculative {
+            Vec::with_capacity(spec_draft_max)
+        } else {
+            Vec::new()
+        };
+        let mut spec_backoff = SpecBackoff::default();
+        let mut spec_steps: usize = 0;
+        let mut spec_proposed: usize = 0;
+        let mut spec_accepted: usize = 0;
+
+        let LlamaState {
+            ctx,
+            cached_tokens,
+            batch,
+            batch_capacity,
+            piece_buf,
+            model,
+            ..
+        } = state;
+        let batch_cap = *batch_capacity;
+
+        let mut emitter = TokenEmitter {
+            model,
+            piece_buf,
+            decoder: encoding_rs::UTF_8.new_decoder(),
+            generated_text: String::with_capacity(max_tokens.min(256).saturating_mul(4)),
+            stop_sequences: &request.stop,
+            completion_tokens: 0,
+            on_event,
+        };
         let mut finish_reason = FinishReason::Length;
         let mut canceled = false;
-        let mut decoder = encoding_rs::UTF_8.new_decoder();
 
-        for iter in 0..max_tokens {
-            // Note: `LlamaSampler::sample` already calls `llama_sampler_accept` internally;
-            // calling `sampler.accept(token)` again would double-advance stateful samplers
-            // (grammar / penalties).
-            let token = sampler.sample(&state.ctx, -1);
-
-            if state.model.is_eog_token(token) {
-                finish_reason = FinishReason::Stop;
-                break;
+        // Sample the first token from the logits already computed by prefill.
+        // Note: `LlamaSampler::sample` already calls `llama_sampler_accept` internally;
+        // calling `sampler.accept(token)` again would double-advance stateful samplers
+        // (grammar / penalties).
+        let mut pending_token = sampler.sample(ctx, -1);
+        match emitter.emit(pending_token) {
+            EmitOutcome::Continue => {}
+            EmitOutcome::Stop(reason) => {
+                finish_reason = reason;
+                return Ok(GenerationResult {
+                    text: emitter.generated_text,
+                    prompt_tokens: prompt_token_count,
+                    completion_tokens: emitter.completion_tokens,
+                    finish_reason,
+                    canceled,
+                });
             }
-
-            match state
-                .model
-                .token_to_piece_bytes(token, PIECE_BYTES_INIT, false, None)
-            {
-                Ok(bytes) => {
-                    state.piece_buf.clear();
-                    state.piece_buf.reserve(bytes.len());
-                    let (_res, _read, _had_errors) =
-                        decoder.decode_to_string(&bytes, &mut state.piece_buf, false);
-                    let piece = state.piece_buf.as_str();
-                    generated_text.push_str(piece);
-
-                    if !request.stop.is_empty()
-                        && let Some(stop_seq) =
-                            check_stop_sequences(&generated_text, &request.stop)
-                    {
-                        generated_text.truncate(generated_text.len() - stop_seq.len());
-                        finish_reason = FinishReason::Stop;
-                        completion_tokens += 1;
-                        break;
-                    }
-
-                    completion_tokens += 1;
-
-                    if matches!(
-                        on_event(GenerationEvent::Token { text: piece }),
-                        ControlFlow::Break(())
-                    ) {
-                        canceled = true;
-                        break;
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to decode token, skipping");
-                    completion_tokens += 1;
-                }
+            EmitOutcome::Canceled => {
+                canceled = true;
+                return Ok(GenerationResult {
+                    text: emitter.generated_text,
+                    prompt_tokens: prompt_token_count,
+                    completion_tokens: emitter.completion_tokens,
+                    finish_reason,
+                    canceled,
+                });
             }
+        }
 
-            // Skip a wasted forward pass on the very last token of a max_tokens-capped run.
-            if iter + 1 >= max_tokens {
-                break;
-            }
-
-            let pos = state.cached_tokens.len();
+        while (emitter.completion_tokens as usize) < max_tokens {
+            let pos = cached_tokens.len();
             if pos >= context_size {
                 finish_reason = FinishReason::Length;
                 break;
             }
 
-            state.batch.clear();
-            if let Err(e) = state.batch.add(token, pos as i32, &[0], true) {
-                state.reset_kv_cache();
+            let remaining = max_tokens - emitter.completion_tokens as usize;
+            draft.clear();
+            if use_speculative && spec_backoff.should_draft() {
+                let max_draft_now = choose_speculative_draft_cap(
+                    spec_draft_max,
+                    remaining,
+                    pos,
+                    context_size,
+                    batch_cap,
+                );
+                if max_draft_now > 0 {
+                    find_ngram_draft_into(
+                        cached_tokens,
+                        pending_token,
+                        SPEC_NGRAM_PRIMARY,
+                        max_draft_now,
+                        &mut draft,
+                    );
+                    if draft.is_empty() && spec_backoff.allow_fallback_ngram() {
+                        find_ngram_draft_into(
+                            cached_tokens,
+                            pending_token,
+                            SPEC_NGRAM_FALLBACK,
+                            max_draft_now.min(SPEC_FALLBACK_MAX_DRAFT),
+                            &mut draft,
+                        );
+                    }
+                }
+            }
+
+            batch.clear();
+            if let Err(e) = batch.add(pending_token, pos as i32, &[0], true) {
+                ctx.clear_kv_cache();
+                cached_tokens.clear();
                 return Err(EngineError::InferenceFailed(format!(
                     "failed to add token to batch: {e}"
                 )));
             }
+            for (i, &dtok) in draft.iter().enumerate() {
+                if let Err(e) = batch.add(dtok, (pos + 1 + i) as i32, &[0], true) {
+                    ctx.clear_kv_cache();
+                    cached_tokens.clear();
+                    return Err(EngineError::InferenceFailed(format!(
+                        "failed to add speculative token to batch: {e}"
+                    )));
+                }
+            }
 
-            if let Err(e) = state.ctx.decode(&mut state.batch) {
-                state.reset_kv_cache();
+            if let Err(e) = ctx.decode(batch) {
+                ctx.clear_kv_cache();
+                cached_tokens.clear();
                 return Err(EngineError::InferenceFailed(format!(
                     "decode step failed: {e}"
                 )));
             }
-            state.cached_tokens.push(token);
+            cached_tokens.push(pending_token);
+
+            if draft.is_empty() {
+                let next_token = sampler.sample(ctx, -1);
+                match emitter.emit(next_token) {
+                    EmitOutcome::Continue => {
+                        pending_token = next_token;
+                    }
+                    EmitOutcome::Stop(reason) => {
+                        finish_reason = reason;
+                        break;
+                    }
+                    EmitOutcome::Canceled => {
+                        canceled = true;
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            // Speculative verification: batch index `j` holds logits after token `j - 1`
+            // (so index `0` predicts after `pending_token`, index `j` predicts after
+            // `draft[j - 1]`, and index `draft.len()` predicts the bonus token after
+            // `draft[draft.len() - 1]`).
+            spec_steps += 1;
+            spec_proposed += draft.len();
+            let total_decoded = pos + 1 + draft.len();
+            let mut accepted = 0usize;
+            let mut next_token: Option<LlamaToken> = None;
+            let mut early_exit: Option<(Option<FinishReason>, bool)> = None;
+
+            for (j, &dtok) in draft.iter().enumerate() {
+                // Lazy sampling avoids scanning vocab logits past the first mismatch.
+                let verified = sampler.sample(ctx, j as i32);
+                if verified == dtok {
+                    accepted += 1;
+                    match emitter.emit(dtok) {
+                        EmitOutcome::Continue => {
+                            cached_tokens.push(dtok);
+                        }
+                        EmitOutcome::Stop(reason) => {
+                            early_exit = Some((Some(reason), false));
+                            break;
+                        }
+                        EmitOutcome::Canceled => {
+                            early_exit = Some((None, true));
+                            break;
+                        }
+                    }
+                } else {
+                    next_token = Some(verified);
+                    break;
+                }
+            }
+
+            spec_accepted += accepted;
+            spec_backoff.record_step(accepted);
+
+            // Truncate any rejected or uncommitted trailing draft tokens so seq 0's KV
+            // cache matches `cached_tokens` exactly.
+            let keep_len = cached_tokens.len();
+            if keep_len < total_decoded {
+                match ctx.clear_kv_cache_seq(Some(0), Some(keep_len as u32), None) {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        debug!(
+                            "partial KV eviction failed during speculative decode; resetting cache"
+                        );
+                        ctx.clear_kv_cache();
+                        cached_tokens.clear();
+                        if early_exit.is_none() {
+                            return Err(EngineError::InferenceFailed(
+                                "failed to truncate rejected speculative tokens from KV cache"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if let Some((reason, was_canceled)) = early_exit {
+                if let Some(r) = reason {
+                    finish_reason = r;
+                }
+                canceled = was_canceled;
+                break;
+            }
+
+            let bonus_or_fix = match next_token {
+                Some(v) => v,
+                None => sampler.sample(ctx, draft.len() as i32),
+            };
+
+            match emitter.emit(bonus_or_fix) {
+                EmitOutcome::Continue => {
+                    pending_token = bonus_or_fix;
+                }
+                EmitOutcome::Stop(reason) => {
+                    finish_reason = reason;
+                    break;
+                }
+                EmitOutcome::Canceled => {
+                    canceled = true;
+                    break;
+                }
+            }
+        }
+
+        if spec_steps > 0 {
+            debug!(
+                model_id = %config.id,
+                spec_steps,
+                spec_proposed,
+                spec_accepted,
+                completion_tokens = emitter.completion_tokens,
+                "n-gram speculative decoding summary"
+            );
         }
 
         Ok(GenerationResult {
-            text: generated_text,
+            text: emitter.generated_text,
             prompt_tokens: prompt_token_count,
-            completion_tokens,
+            completion_tokens: emitter.completion_tokens,
             finish_reason,
             canceled,
         })
+    }
+}
+
+enum EmitOutcome {
+    Continue,
+    Stop(FinishReason),
+    Canceled,
+}
+
+struct TokenEmitter<'a, 'b> {
+    model: &'a LlamaModel,
+    piece_buf: &'a mut String,
+    decoder: encoding_rs::Decoder,
+    generated_text: String,
+    stop_sequences: &'a [String],
+    completion_tokens: u32,
+    on_event: &'b mut dyn FnMut(GenerationEvent<'_>) -> ControlFlow<()>,
+}
+
+impl TokenEmitter<'_, '_> {
+    fn emit(&mut self, token: LlamaToken) -> EmitOutcome {
+        if self.model.is_eog_token(token) {
+            return EmitOutcome::Stop(FinishReason::Stop);
+        }
+
+        match self
+            .model
+            .token_to_piece_bytes(token, PIECE_BYTES_INIT, false, None)
+        {
+            Ok(bytes) => {
+                self.piece_buf.clear();
+                self.piece_buf.reserve(bytes.len());
+                let (_res, _read, _had_errors) =
+                    self.decoder
+                        .decode_to_string(&bytes, self.piece_buf, false);
+                let piece = self.piece_buf.as_str();
+                self.generated_text.push_str(piece);
+
+                if !self.stop_sequences.is_empty()
+                    && let Some(stop_seq) =
+                        check_stop_sequences(&self.generated_text, self.stop_sequences)
+                {
+                    self.generated_text
+                        .truncate(self.generated_text.len() - stop_seq.len());
+                    self.completion_tokens += 1;
+                    return EmitOutcome::Stop(FinishReason::Stop);
+                }
+
+                self.completion_tokens += 1;
+
+                if matches!(
+                    (self.on_event)(GenerationEvent::Token { text: piece }),
+                    ControlFlow::Break(())
+                ) {
+                    return EmitOutcome::Canceled;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to decode token, skipping");
+                self.completion_tokens += 1;
+            }
+        }
+
+        EmitOutcome::Continue
     }
 }
 
@@ -1075,6 +1542,20 @@ mod scripted_adapter_tests {
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         }
     }
 
@@ -1251,6 +1732,16 @@ mod perf_helper_tests {
         assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q5_0), KvCacheType::Q5_0);
         assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q4_1), KvCacheType::Q4_1);
         assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q4_0), KvCacheType::Q4_0);
+        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Iq4Nl), KvCacheType::IQ4_NL);
+        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q4K), KvCacheType::Q4_K);
+        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q5K), KvCacheType::Q5_K);
+    }
+
+    #[test]
+    fn rope_scaling_maps_all_variants() {
+        assert_eq!(rope_scaling_to_llama(RopeScalingMode::None), RopeScalingType::None);
+        assert_eq!(rope_scaling_to_llama(RopeScalingMode::Linear), RopeScalingType::Linear);
+        assert_eq!(rope_scaling_to_llama(RopeScalingMode::Yarn), RopeScalingType::Yarn);
     }
 
     #[test]
@@ -1285,5 +1776,153 @@ mod perf_helper_tests {
         assert!(schema_gbnf.contains("root"));
         assert!(schema_gbnf.contains("name"));
         assert!(schema_gbnf.contains("age"));
+    }
+
+    fn base_req() -> ChatCompletionRequest {
+        ChatCompletionRequest {
+            model: "test".into(),
+            messages: vec![],
+            stream: false,
+            temperature: 0.0,
+            top_p: 0.9,
+            max_tokens: 16,
+            stop: Vec::new(),
+            seed: None,
+            response_format: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
+        }
+    }
+
+    #[test]
+    fn find_ngram_draft_handles_empty_short_zero_and_no_match() {
+        assert_eq!(find_ngram_draft(&toks(&[]), 3, 4), toks(&[]));
+        assert_eq!(find_ngram_draft(&toks(&[1, 2]), 3, 4), toks(&[]));
+        assert_eq!(find_ngram_draft(&toks(&[1, 2, 3]), 3, 4), toks(&[]));
+        assert_eq!(find_ngram_draft(&toks(&[1, 2, 3, 4]), 0, 4), toks(&[]));
+        assert_eq!(find_ngram_draft(&toks(&[1, 2, 3, 1, 2, 3]), 3, 0), toks(&[]));
+        assert_eq!(find_ngram_draft(&toks(&[1, 2, 3, 4, 5, 6, 7]), 3, 4), toks(&[]));
+    }
+
+    #[test]
+    fn find_ngram_draft_prefers_most_recent_match_and_caps_len() {
+        // Two earlier occurrences of `[1, 2, 3]`: first followed by `[10, 11, 12]`,
+        // second (most recent) followed by `[20, 21, 22, 23, 24]`.
+        let hist = toks(&[1, 2, 3, 10, 11, 12, 1, 2, 3, 20, 21, 22, 23, 24, 1, 2, 3]);
+        assert_eq!(find_ngram_draft(&hist, 3, 4), toks(&[20, 21, 22, 23]));
+        assert_eq!(find_ngram_draft(&hist, 3, 2), toks(&[20, 21]));
+        // `n = 1` matches most recent earlier `3` (followed by `20, 21, 22`).
+        assert_eq!(find_ngram_draft(&hist, 1, 3), toks(&[20, 21, 22]));
+    }
+
+    #[test]
+    fn find_ngram_draft_handles_self_overlap_and_cycles() {
+        // `[7, 7, 7]` at 0..3 matches trailing `[7, 7, 7]` at 1..4; next token is `7`.
+        assert_eq!(find_ngram_draft(&toks(&[7, 7, 7, 7]), 3, 4), toks(&[7]));
+        // Repeating cycle `[1, 2, 3]` followed by `[1, 2, 3]`.
+        assert_eq!(
+            find_ngram_draft(&toks(&[1, 2, 3, 1, 2, 3]), 3, 4),
+            toks(&[1, 2, 3])
+        );
+        // Zero-alloc variant clears stale buffer entries on miss and matches `find_ngram_draft`.
+        let mut buf = toks(&[99, 98, 97]);
+        find_ngram_draft_into(&toks(&[1, 2, 3, 4, 5]), LlamaToken(6), 3, 4, &mut buf);
+        assert!(buf.is_empty());
+        find_ngram_draft_into(&toks(&[1, 2, 3, 4, 5, 1, 2]), LlamaToken(3), 3, 2, &mut buf);
+        assert_eq!(buf, toks(&[4, 5]));
+    }
+
+    #[test]
+    fn count_accepted_draft_cases() {
+        assert_eq!(count_accepted_draft(&toks(&[]), &toks(&[])), 0);
+        assert_eq!(count_accepted_draft(&toks(&[1, 2, 3]), &toks(&[1, 2, 3])), 3);
+        assert_eq!(count_accepted_draft(&toks(&[1, 2, 3]), &toks(&[1, 2, 9])), 2);
+        assert_eq!(count_accepted_draft(&toks(&[1, 2, 3]), &toks(&[9, 2, 3])), 0);
+        assert_eq!(count_accepted_draft(&toks(&[1, 2]), &toks(&[1, 2, 3, 4])), 2);
+        assert_eq!(count_accepted_draft(&toks(&[1, 2, 3, 4]), &toks(&[1, 2])), 2);
+    }
+
+    #[test]
+    fn is_pure_greedy_decoding_gates_correctly() {
+        let mut req = base_req();
+        assert!(is_pure_greedy_decoding(&req));
+
+        req.response_format = Some(ResponseFormat::Text);
+        req.repeat_penalty = Some(1.0);
+        assert!(is_pure_greedy_decoding(&req));
+
+        req.temperature = 0.7;
+        assert!(!is_pure_greedy_decoding(&req));
+
+        req.temperature = f32::NAN;
+        assert!(!is_pure_greedy_decoding(&req));
+
+        req.temperature = 0.0;
+        req.response_format = Some(ResponseFormat::JsonObject);
+        assert!(!is_pure_greedy_decoding(&req));
+
+        req.response_format = None;
+        req.repeat_penalty = Some(1.1);
+        assert!(!is_pure_greedy_decoding(&req));
+    }
+
+    #[test]
+    fn choose_speculative_draft_cap_respects_all_limits() {
+        assert_eq!(
+            choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 10, 4096, 2048),
+            SPEC_MAX_DRAFT
+        );
+        assert_eq!(choose_speculative_draft_cap(12, 100, 10, 4096, 2048), 12);
+        assert_eq!(choose_speculative_draft_cap(SPEC_MAX_DRAFT, 1, 10, 4096, 2048), 0);
+        assert_eq!(choose_speculative_draft_cap(SPEC_MAX_DRAFT, 3, 10, 4096, 2048), 2);
+        assert_eq!(choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 4095, 4096, 2048), 0);
+        assert_eq!(choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 4093, 4096, 2048), 2);
+        assert_eq!(choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 10, 4096, 1), 0);
+        assert_eq!(choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 10, 4096, 4), 3);
+    }
+
+    #[test]
+    fn spec_backoff_disables_fallback_cools_down_and_resets_on_hit() {
+        let mut backoff = SpecBackoff::default();
+        assert!(backoff.should_draft());
+        assert!(backoff.allow_fallback_ngram());
+
+        // 1st miss: disables 3-gram fallback, no cooldown yet.
+        backoff.record_step(0);
+        assert!(!backoff.allow_fallback_ngram());
+        assert!(backoff.should_draft());
+
+        // 2nd miss: enters 4-step cooldown.
+        backoff.record_step(0);
+        for _ in 0..4 {
+            assert!(!backoff.should_draft());
+        }
+        assert!(backoff.should_draft());
+
+        // 3rd miss: enters 8-step cooldown.
+        backoff.record_step(0);
+        for _ in 0..8 {
+            assert!(!backoff.should_draft());
+        }
+        assert!(backoff.should_draft());
+
+        // 4th and 5th misses: capped at 16-step cooldown.
+        backoff.record_step(0);
+        for _ in 0..16 {
+            assert!(!backoff.should_draft());
+        }
+        assert!(backoff.should_draft());
+
+        backoff.record_step(0);
+        for _ in 0..16 {
+            assert!(!backoff.should_draft());
+        }
+        assert!(backoff.should_draft());
+
+        // Any accepted token resets miss count and cooldown immediately.
+        backoff.record_step(1);
+        assert!(backoff.allow_fallback_ngram());
+        assert!(backoff.should_draft());
     }
 }

@@ -50,6 +50,20 @@ fn local_model(id: &str, path: PathBuf, lazy: bool) -> ModelConfig {
         dtype: None,
         hf_token_env: None,
         adapters: Vec::new(),
+        keep_alive_secs: None,
+        flash_attn: None,
+        swa_full: None,
+        cpu_moe: None,
+        rope_scaling_type: None,
+        rope_freq_base: None,
+        rope_freq_scale: None,
+        yarn_ext_factor: None,
+        yarn_attn_factor: None,
+        yarn_beta_fast: None,
+        yarn_beta_slow: None,
+        yarn_orig_ctx: None,
+        speculative_ngram: None,
+        speculative_draft_max: None,
     }
 }
 
@@ -225,6 +239,20 @@ fn overbudget_pinned_config_fails_validation() {
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         }
     }
 
@@ -372,6 +400,20 @@ fn integration_gpu_id_exceeds_declared_device_count_rejected() {
         dtype: None,
         hf_token_env: None,
         adapters: Vec::new(),
+        keep_alive_secs: None,
+        flash_attn: None,
+        swa_full: None,
+        cpu_moe: None,
+        rope_scaling_type: None,
+        rope_freq_base: None,
+        rope_freq_scale: None,
+        yarn_ext_factor: None,
+        yarn_attn_factor: None,
+        yarn_beta_fast: None,
+        yarn_beta_slow: None,
+        yarn_orig_ctx: None,
+        speculative_ngram: None,
+        speculative_draft_max: None,
     }];
     let err = cfg.validate().unwrap_err();
     assert!(

@@ -1,16 +1,30 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::broadcast;
 
 use crate::admin::types::RequestEvent;
 
 const BROADCAST_CAPACITY: usize = 256;
 
+/// Parse the event's RFC3339 timestamp once at record time for terminal events
+/// counted by `recent_rollup()`. Non-terminal or unparseable events get
+/// `i64::MIN` so rollup window comparisons skip them with a single int check.
+fn event_timestamp_ms(event: &RequestEvent) -> i64 {
+    match event {
+        RequestEvent::Completed { ts, .. } | RequestEvent::Failed { ts, .. } => {
+            chrono::DateTime::parse_from_rfc3339(ts)
+                .map(|dt| dt.timestamp_millis())
+                .unwrap_or(i64::MIN)
+        }
+        _ => i64::MIN,
+    }
+}
+
 pub struct RequestTracker {
-    history: RwLock<VecDeque<RequestEvent>>,
+    history: Mutex<VecDeque<(i64, RequestEvent)>>,
     capacity: usize,
     tx: broadcast::Sender<RequestEvent>,
     in_flight: DashMap<String, Arc<AtomicUsize>>,
@@ -20,7 +34,7 @@ impl RequestTracker {
     pub fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAPACITY);
         Self {
-            history: RwLock::new(VecDeque::with_capacity(capacity)),
+            history: Mutex::new(VecDeque::with_capacity(capacity)),
             capacity,
             tx,
             in_flight: DashMap::new(),
@@ -34,23 +48,28 @@ impl RequestTracker {
         if self.tx.receiver_count() > 0 {
             let _ = self.tx.send(event.clone());
         }
-        let mut guard = self.history.write().await;
+        if self.capacity == 0 {
+            return;
+        }
+        let ts_ms = event_timestamp_ms(&event);
+        let mut guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() == self.capacity {
             guard.pop_front();
         }
-        guard.push_back(event);
+        guard.push_back((ts_ms, event));
     }
 
     /// Return the `n` most recent events in chronological order (oldest first).
     pub async fn tail(&self, n: usize) -> Vec<RequestEvent> {
-        let guard = self.history.read().await;
+        let guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
         let skip = guard.len().saturating_sub(n);
-        guard.iter().skip(skip).cloned().collect()
+        guard.iter().skip(skip).map(|(_, ev)| ev.clone()).collect()
     }
 
     /// Return every event currently in the ring buffer, oldest first.
     pub async fn snapshot_all(&self) -> Vec<RequestEvent> {
-        self.history.read().await.iter().cloned().collect()
+        let guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().map(|(_, ev)| ev.clone()).collect()
     }
 
     /// Subscribe to live events. Each subscriber gets its own receiver;
@@ -92,31 +111,36 @@ impl RequestTracker {
     }
 
     pub async fn recent_rollup(&self) -> crate::admin::types::RecentRollup {
-        let now = chrono::Utc::now();
-        let cutoff = now - chrono::Duration::seconds(60);
-        let all = self.snapshot_all().await;
+        let cutoff_ms = (chrono::Utc::now() - chrono::Duration::seconds(60)).timestamp_millis();
         let mut req_count = 0u64;
         let mut err_count = 0u64;
         let mut ttfts: Vec<u64> = Vec::new();
-        for ev in all.iter() {
-            let (ts, is_terminal, is_error) = match ev {
-                crate::admin::types::RequestEvent::Completed { ts, ttft_ms, .. } => {
-                    if let Some(t) = ttft_ms { ttfts.push(*t); }
-                    (ts, true, false)
+        {
+            let guard = self.history.lock().unwrap_or_else(|e| e.into_inner());
+            for (ts_ms, ev) in guard.iter() {
+                if *ts_ms < cutoff_ms {
+                    continue;
                 }
-                crate::admin::types::RequestEvent::Failed { ts, .. } => (ts, true, true),
-                _ => continue,
-            };
-            if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(ts)
-                && parsed >= cutoff && is_terminal {
-                    req_count += 1;
-                    if is_error { err_count += 1; }
+                match ev {
+                    RequestEvent::Completed { ttft_ms, .. } => {
+                        req_count += 1;
+                        if let Some(t) = ttft_ms {
+                            ttfts.push(*t);
+                        }
+                    }
+                    RequestEvent::Failed { .. } => {
+                        req_count += 1;
+                        err_count += 1;
+                    }
+                    _ => {}
                 }
+            }
         }
         ttfts.sort_unstable();
         let percentile = |pct: f64| -> Option<u64> {
-            if ttfts.is_empty() { None }
-            else {
+            if ttfts.is_empty() {
+                None
+            } else {
                 let idx = ((ttfts.len() as f64 - 1.0) * pct).round() as usize;
                 Some(ttfts[idx])
             }
@@ -229,5 +253,104 @@ mod tests {
         assert_eq!(r.requests_last_60s, 2);
         assert_eq!(r.errors_last_60s, 1);
         assert_eq!(r.ttft_p50_ms, Some(100));
+    }
+
+    #[tokio::test]
+    async fn recent_rollup_excludes_stale_invalid_and_canceled_events() {
+        let t = RequestTracker::new(20);
+        let stale_ts = (chrono::Utc::now() - chrono::Duration::seconds(120)).to_rfc3339();
+        let fresh_ts = chrono::Utc::now().to_rfc3339();
+
+        // Stale Completed (>60s) — must NOT count or skew ttft percentiles.
+        t.record(RequestEvent::Completed {
+            id: "old".into(),
+            ts: stale_ts.clone(),
+            route: None,
+            matched_rule: None,
+            backend: "m".into(),
+            fallback_count: 0,
+            status: "ok".into(),
+            ttft_ms: Some(9999),
+            duration_ms: 10_000,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        }).await;
+        // Stale Failed (>60s) — must NOT count.
+        t.record(RequestEvent::Failed {
+            id: "old_err".into(),
+            ts: stale_ts,
+            backend: "m".into(),
+            reason: "timeout".into(),
+            duration_ms: 1000,
+        }).await;
+        // Unparseable timestamp — must NOT count or skew ttft percentiles.
+        t.record(RequestEvent::Completed {
+            id: "bad_ts".into(),
+            ts: "not-a-timestamp".into(),
+            route: None,
+            matched_rule: None,
+            backend: "m".into(),
+            fallback_count: 0,
+            status: "ok".into(),
+            ttft_ms: Some(8888),
+            duration_ms: 10,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        }).await;
+        // Canceled within window — non-terminal for rollup.
+        t.record(RequestEvent::Canceled {
+            id: "cancel".into(),
+            ts: fresh_ts.clone(),
+            backend: "m".into(),
+            duration_ms: 20,
+        }).await;
+        // Fresh Completed events with known TTFTs.
+        for (id, ttft) in [("c1", 10u64), ("c2", 20), ("c3", 30), ("c4", 40)] {
+            t.record(RequestEvent::Completed {
+                id: id.into(),
+                ts: fresh_ts.clone(),
+                route: None,
+                matched_rule: None,
+                backend: "m".into(),
+                fallback_count: 0,
+                status: "ok".into(),
+                ttft_ms: Some(ttft),
+                duration_ms: 100,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+            }).await;
+        }
+        // Fresh Completed without ttft_ms — counts toward requests only.
+        t.record(RequestEvent::Completed {
+            id: "c5".into(),
+            ts: fresh_ts,
+            route: None,
+            matched_rule: None,
+            backend: "m".into(),
+            fallback_count: 0,
+            status: "ok".into(),
+            ttft_ms: None,
+            duration_ms: 50,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        }).await;
+
+        let r = t.recent_rollup().await;
+        assert_eq!(r.requests_last_60s, 5);
+        assert_eq!(r.errors_last_60s, 0);
+        // ttfts = [10, 20, 30, 40]: p50 idx = round(3 * 0.5) = 2 -> 30, p95 idx = round(3 * 0.95) = 3 -> 40.
+        assert_eq!(r.ttft_p50_ms, Some(30));
+        assert_eq!(r.ttft_p95_ms, Some(40));
+    }
+
+    #[tokio::test]
+    async fn zero_capacity_tracker_does_not_store_or_panic() {
+        let t = RequestTracker::new(0);
+        let mut rx = t.subscribe();
+        t.record(started("z")).await;
+        assert!(t.snapshot_all().await.is_empty());
+        assert!(t.tail(5).await.is_empty());
+        let got = rx.try_recv().expect("broadcast should still deliver");
+        assert!(matches!(got, RequestEvent::Started { id, .. } if id == "z"));
     }
 }

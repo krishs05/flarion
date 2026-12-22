@@ -67,6 +67,21 @@ pub trait InferenceBackend: Send + Sync {
     /// cycle). Default no-op for backends that don't drive eviction
     /// (cloud).
     async fn bind_evictor(&self, _evictor: Weak<dyn Evictor>) {}
+
+    /// Idle TTL after which a background sweeper may unload this backend.
+    /// Returns `None` when idle eviction is disabled or unsupported (cloud,
+    /// routes, pinned models).
+    fn idle_keep_alive(&self) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Unload this backend if it has been idle for at least `max_idle`.
+    /// Returns `Ok(true)` if unloaded, `Ok(false)` if kept resident (busy,
+    /// pinned, already unloaded, or not idle long enough). Default no-op for
+    /// backends without resident resources.
+    async fn unload_if_idle(&self, _max_idle: std::time::Duration) -> Result<bool, EngineError> {
+        Ok(false)
+    }
 }
 
 /// Eviction orchestrator handed to each local backend after registry

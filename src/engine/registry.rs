@@ -49,6 +49,30 @@ impl BackendRegistry {
     pub fn backends(&self) -> Vec<Arc<dyn InferenceBackend>> {
         self.backends.values().cloned().collect()
     }
+
+    /// Sweep all registered backends that advertise an `idle_keep_alive` TTL
+    /// and attempt to unload each if idle for at least its TTL. Errors are
+    /// logged at `warn` and skipped. Returns the number of backends unloaded.
+    pub async fn sweep_idle(&self) -> usize {
+        let mut unloaded = 0;
+        for (id, backend) in &self.backends {
+            let Some(ttl) = backend.idle_keep_alive() else {
+                continue;
+            };
+            match backend.unload_if_idle(ttl).await {
+                Ok(true) => unloaded += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        model_id = %id,
+                        error = %e,
+                        "idle sweeper failed to unload model"
+                    );
+                }
+            }
+        }
+        unloaded
+    }
 }
 
 impl Default for BackendRegistry {
@@ -134,5 +158,94 @@ mod tests {
         let reg = Arc::new(BackendRegistry::new());
         let err = reg.unload("nope").await.unwrap_err();
         assert!(matches!(err, crate::error::EngineError::ModelNotFound(_)));
+    }
+
+    struct IdleMockBackend {
+        id: String,
+        ttl: Option<std::time::Duration>,
+        outcome: Result<bool, crate::error::EngineError>,
+    }
+
+    #[async_trait::async_trait]
+    impl InferenceBackend for IdleMockBackend {
+        async fn load(&self) -> Result<(), crate::error::EngineError> {
+            Ok(())
+        }
+        async fn chat_completion(
+            &self,
+            _req: crate::api::types::ChatCompletionRequest,
+        ) -> Result<crate::api::types::ChatCompletionResponse, crate::error::EngineError> {
+            unreachable!()
+        }
+        async fn chat_completion_stream(
+            &self,
+            _req: crate::api::types::ChatCompletionRequest,
+            _tx: tokio::sync::mpsc::Sender<crate::api::types::ChatCompletionChunk>,
+        ) -> Result<(), crate::error::EngineError> {
+            unreachable!()
+        }
+        fn model_info(&self) -> ModelInfo {
+            ModelInfo {
+                id: self.id.clone(),
+                context_size: 128,
+                loaded: true,
+                provider: "mock".into(),
+            }
+        }
+        fn provider(&self) -> &'static str {
+            "mock"
+        }
+        fn idle_keep_alive(&self) -> Option<std::time::Duration> {
+            self.ttl
+        }
+        async fn unload_if_idle(
+            &self,
+            max_idle: std::time::Duration,
+        ) -> Result<bool, crate::error::EngineError> {
+            assert_eq!(Some(max_idle), self.ttl);
+            match &self.outcome {
+                Ok(b) => Ok(*b),
+                Err(_) => Err(crate::error::EngineError::BackendBusy),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sweep_idle_counts_unloaded_and_skips_errors_and_none() {
+        use std::time::Duration;
+        let mut reg = BackendRegistry::new();
+        reg.insert(
+            "unloaded".into(),
+            Arc::new(IdleMockBackend {
+                id: "unloaded".into(),
+                ttl: Some(Duration::from_secs(10)),
+                outcome: Ok(true),
+            }),
+        );
+        reg.insert(
+            "kept".into(),
+            Arc::new(IdleMockBackend {
+                id: "kept".into(),
+                ttl: Some(Duration::from_secs(20)),
+                outcome: Ok(false),
+            }),
+        );
+        reg.insert(
+            "busy-err".into(),
+            Arc::new(IdleMockBackend {
+                id: "busy-err".into(),
+                ttl: Some(Duration::from_secs(5)),
+                outcome: Err(crate::error::EngineError::BackendBusy),
+            }),
+        );
+        reg.insert(
+            "no-ttl".into(),
+            Arc::new(IdleMockBackend {
+                id: "no-ttl".into(),
+                ttl: None,
+                outcome: Ok(true),
+            }),
+        );
+        assert_eq!(reg.sweep_idle().await, 1);
     }
 }

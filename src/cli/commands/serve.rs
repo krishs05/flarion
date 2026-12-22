@@ -143,6 +143,45 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         backend.bind_evictor(evictor_weak.clone()).await;
     }
 
+    // Spawn the idle-model TTL sweeper only if at least one backend opts in.
+    let sweeper_shutdown = Arc::new(tokio::sync::Notify::new());
+    let min_ttl = registry
+        .backends()
+        .into_iter()
+        .filter_map(|b| b.idle_keep_alive())
+        .filter(|d| !d.is_zero())
+        .min();
+    let sweeper_handle = min_ttl.map(|ttl| {
+        let registry_for_sweeper = registry.clone();
+        let shutdown_rx = sweeper_shutdown.clone();
+        let period = (ttl / 2).clamp(
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(30),
+        );
+        tracing::info!(
+            interval_secs = period.as_secs_f64(),
+            min_ttl_secs = ttl.as_secs_f64(),
+            "starting idle model sweeper"
+        );
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate first tick so startup does not immediately sweep.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.notified() => break,
+                    _ = ticker.tick() => {
+                        let unloaded = registry_for_sweeper.sweep_idle().await;
+                        if unloaded > 0 {
+                            tracing::info!(unloaded, "idle sweeper unloaded model(s)");
+                        }
+                    }
+                }
+            }
+        })
+    });
+
     let main_addr = format!("{}:{}", config.server.host, config.server.port);
 
     let admin_state = Arc::new(crate::admin::state::AdminState::new(
@@ -207,6 +246,14 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             .await
             .map_err(|e| e.into()),
     };
+
+    // Stop the idle sweeper before draining backends so TTL eviction never
+    // races graceful shutdown. `notify_one` stores a permit so it cannot be
+    // missed even if shutdown triggers before the task first polls `notified`.
+    if let Some(handle) = sweeper_handle {
+        sweeper_shutdown.notify_one();
+        let _ = handle.await;
+    }
 
     tracing::info!("draining backend workers");
     for backend in registry.backends() {
@@ -346,6 +393,20 @@ mod tests {
                 dtype: None,
                 hf_token_env: None,
                 adapters: Vec::new(),
+                keep_alive_secs: None,
+                flash_attn: None,
+                swa_full: None,
+                cpu_moe: None,
+                rope_scaling_type: None,
+                rope_freq_base: None,
+                rope_freq_scale: None,
+                yarn_ext_factor: None,
+                yarn_attn_factor: None,
+                yarn_beta_fast: None,
+                yarn_beta_slow: None,
+                yarn_orig_ctx: None,
+                speculative_ngram: None,
+                speculative_draft_max: None,
             }],
             ..FlarionConfig::default()
         }
@@ -438,6 +499,20 @@ mod tests {
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         };
         let scheduler = Scheduler::new(vec![]);
         let coord = Arc::new(Mutex::new(()));
@@ -491,6 +566,20 @@ mod tests {
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         };
         let scheduler = Scheduler::new(vec![]);
         let coord = Arc::new(Mutex::new(()));

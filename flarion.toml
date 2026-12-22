@@ -30,6 +30,10 @@ port = 8080
 # Wins over vram_budget_mb default. Useful for heterogeneous hardware.
 # vram_budget_overrides = { 0 = 22000, 1 = 16000 }
 
+# Idle TTL (seconds) before unloading local models. Unset or 0 disables
+# idle eviction (keep loaded forever). Per-model `keep_alive_secs` overrides.
+# keep_alive_secs = 300
+
 # Local llama.cpp model
 [[models]]
 id = "my-model"
@@ -40,11 +44,25 @@ gpu_layers = 99
 # threads = 8
 # batch_size = 512
 # ubatch_size = 512          # physical micro-batch size for prompt eval
-# kv_cache_type_k = "f16"    # KV cache quantization for K: f16, bf16, q8_0, q5_1, q5_0, q4_1, q4_0
-# kv_cache_type_v = "f16"    # KV cache quantization for V: f16, bf16, q8_0, q5_1, q5_0, q4_1, q4_0
+# kv_cache_type_k = "f16"    # KV cache quantization for K: f16, bf16, q8_0, q5_1, q5_0, q4_1, q4_0, iq4_nl, q4_k, q5_k
+# kv_cache_type_v = "f16"    # KV cache quantization for V: f16, bf16, q8_0, q5_1, q5_0, q4_1, q4_0, iq4_nl, q4_k, q5_k
 # use_mmap = true            # memory-map GGUF weights from disk
 # use_mlock = false          # lock model weights into RAM (prevent swapping)
 # prefix_cache_slots = 4     # number of cached prompt-prefix KV slots
+# keep_alive_secs = 300      # idle TTL override (0 disables; pinned models never evict)
+# flash_attn = "auto"        # flash attention mode: auto, enabled, disabled (cannot disable with quantized V)
+# swa_full = true            # keep full sliding-window attention cache (recommended with prefix cache)
+# cpu_moe = false            # offload MoE expert tensors to CPU
+# rope_scaling_type = "none" # RoPE scaling: none, linear, yarn
+# rope_freq_base = 10000.0   # custom RoPE frequency base (> 0)
+# rope_freq_scale = 1.0      # custom RoPE frequency scale (> 0)
+# yarn_ext_factor = -1.0     # YaRN extrapolation mix factor
+# yarn_attn_factor = 1.0     # YaRN attention magnitude scale
+# yarn_beta_fast = 32.0      # YaRN low correction dim
+# yarn_beta_slow = 1.0       # YaRN high correction dim
+# yarn_orig_ctx = 4096       # YaRN original training context size
+# speculative_ngram = true   # enable pure-Rust n-gram speculative decoding (greedy)
+# speculative_draft_max = 8  # max speculative draft tokens per step (1..=16)
 # seed = 42
 # Phase 2f: lazy = true defers model load until first request.
 # lazy = true

@@ -202,6 +202,11 @@ pub struct ServerConfig {
     /// (whether Auto or Fixed). Unlisted devices use the default.
     #[serde(default)]
     pub vram_budget_overrides: std::collections::HashMap<u32, u64>,
+
+    /// Default idle TTL in seconds before unloading local models.
+    /// `None` or `Some(0)` disables idle eviction (keep loaded forever).
+    #[serde(default)]
+    pub keep_alive_secs: Option<u64>,
 }
 
 impl Default for ServerConfig {
@@ -217,6 +222,7 @@ impl Default for ServerConfig {
             vram_budget_mb: VramBudgetSetting::Fixed(0),
             vram_budget_headroom_mb: default_vram_headroom_mb(),
             vram_budget_overrides: std::collections::HashMap::new(),
+            keep_alive_secs: None,
         }
     }
 }
@@ -362,6 +368,49 @@ pub struct ModelConfig {
     pub use_mlock: Option<bool>,
     #[serde(default)]
     pub prefix_cache_slots: Option<usize>,
+    /// Idle TTL in seconds overriding `server.keep_alive_secs`. `Some(0)` opts
+    /// this model out of idle eviction. Local backends only.
+    #[serde(default)]
+    pub keep_alive_secs: Option<u64>,
+    /// Flash attention mode for the local llama.cpp backend.
+    #[serde(default)]
+    pub flash_attn: Option<FlashAttnMode>,
+    /// Keep the full sliding-window attention cache (recommended with prefix cache).
+    #[serde(default)]
+    pub swa_full: Option<bool>,
+    /// Offload MoE expert tensors to CPU.
+    #[serde(default)]
+    pub cpu_moe: Option<bool>,
+    /// RoPE scaling strategy for extended contexts.
+    #[serde(default)]
+    pub rope_scaling_type: Option<RopeScalingMode>,
+    /// Custom RoPE frequency base (must be > 0).
+    #[serde(default)]
+    pub rope_freq_base: Option<f32>,
+    /// Custom RoPE frequency scale (must be > 0).
+    #[serde(default)]
+    pub rope_freq_scale: Option<f32>,
+    /// YaRN extrapolation mix factor.
+    #[serde(default)]
+    pub yarn_ext_factor: Option<f32>,
+    /// YaRN attention magnitude scale factor.
+    #[serde(default)]
+    pub yarn_attn_factor: Option<f32>,
+    /// YaRN low correction dim.
+    #[serde(default)]
+    pub yarn_beta_fast: Option<f32>,
+    /// YaRN high correction dim.
+    #[serde(default)]
+    pub yarn_beta_slow: Option<f32>,
+    /// YaRN original training context size.
+    #[serde(default)]
+    pub yarn_orig_ctx: Option<u32>,
+    /// Enable pure-Rust n-gram speculative decoding for greedy generation.
+    #[serde(default)]
+    pub speculative_ngram: Option<bool>,
+    /// Maximum speculative draft tokens per step (valid range: 1..=16).
+    #[serde(default)]
+    pub speculative_draft_max: Option<usize>,
     pub seed: Option<u32>,
 
     // Cloud-only
@@ -456,6 +505,30 @@ pub enum KvCacheQuant {
     Q4_1,
     #[serde(rename = "q4_0")]
     Q4_0,
+    #[serde(rename = "iq4_nl")]
+    Iq4Nl,
+    #[serde(rename = "q4_k")]
+    Q4K,
+    #[serde(rename = "q5_k")]
+    Q5K,
+}
+
+/// Flash attention policy for the local llama.cpp backend.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashAttnMode {
+    Auto,
+    Enabled,
+    Disabled,
+}
+
+/// RoPE frequency scaling mode for the local llama.cpp backend.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RopeScalingMode {
+    None,
+    Linear,
+    Yarn,
 }
 
 /// LoRA adapter loaded at model load time (merge-only in Wave 7).
@@ -665,7 +738,8 @@ impl FlarionConfig {
             }
         }
 
-        for m in &self.models {
+        let server_keep_alive = self.server.keep_alive_secs;
+        for m in &mut self.models {
             match m.backend {
                 BackendType::Local => {
                     reject_hf_fields_on_non_hf(m)?;
@@ -677,6 +751,43 @@ impl FlarionConfig {
                         return Err(ConfigError::ModelPathMissing {
                             id: m.id.clone(),
                             path: path.clone(),
+                        });
+                    }
+                    if m.keep_alive_secs.is_none() {
+                        m.keep_alive_secs = server_keep_alive;
+                    }
+                    if m.flash_attn == Some(FlashAttnMode::Disabled)
+                        && let Some(q) = m.kv_cache_type_v
+                        && q != KvCacheQuant::F16
+                        && q != KvCacheQuant::Bf16
+                    {
+                        return Err(ConfigError::FlashAttnDisabledWithQuantizedV {
+                            id: m.id.clone(),
+                            kv_cache_type_v: q,
+                        });
+                    }
+                    if let Some(base) = m.rope_freq_base
+                        && (!base.is_finite() || base <= 0.0)
+                    {
+                        return Err(ConfigError::InvalidRopeFreqBase {
+                            id: m.id.clone(),
+                            value: base,
+                        });
+                    }
+                    if let Some(scale) = m.rope_freq_scale
+                        && (!scale.is_finite() || scale <= 0.0)
+                    {
+                        return Err(ConfigError::InvalidRopeFreqScale {
+                            id: m.id.clone(),
+                            value: scale,
+                        });
+                    }
+                    if let Some(draft_max) = m.speculative_draft_max
+                        && !(1..=16).contains(&draft_max)
+                    {
+                        return Err(ConfigError::InvalidSpeculativeDraftMax {
+                            id: m.id.clone(),
+                            value: draft_max,
                         });
                     }
                 }
@@ -1244,6 +1355,19 @@ pub enum ConfigError {
     HfAdapterNeedsPathOrRepo { id: String, index: usize },
     #[error("model '{id}': adapter #{index} cannot set both `path` and `repo`")]
     HfAdapterPathAndRepoExclusive { id: String, index: usize },
+    #[error(
+        "model '{id}': flash_attn = \"disabled\" is incompatible with quantized kv_cache_type_v ({kv_cache_type_v:?}); use f16 or bf16, or set flash_attn = \"auto\" / \"enabled\""
+    )]
+    FlashAttnDisabledWithQuantizedV {
+        id: String,
+        kv_cache_type_v: KvCacheQuant,
+    },
+    #[error("model '{id}': rope_freq_base must be finite and > 0.0 (got {value})")]
+    InvalidRopeFreqBase { id: String, value: f32 },
+    #[error("model '{id}': rope_freq_scale must be finite and > 0.0 (got {value})")]
+    InvalidRopeFreqScale { id: String, value: f32 },
+    #[error("model '{id}': speculative_draft_max must be in 1..=16 (got {value})")]
+    InvalidSpeculativeDraftMax { id: String, value: usize },
 }
 
 #[cfg(test)]
@@ -1280,6 +1404,20 @@ mod tests {
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         }
     }
 
@@ -1313,6 +1451,20 @@ mod tests {
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         }
     }
 
@@ -1618,6 +1770,20 @@ path = "/tmp/x.gguf"
                 dtype: None,
                 hf_token_env: None,
                 adapters: Vec::new(),
+                keep_alive_secs: None,
+                flash_attn: None,
+                swa_full: None,
+                cpu_moe: None,
+                rope_scaling_type: None,
+                rope_freq_base: None,
+                rope_freq_scale: None,
+                yarn_ext_factor: None,
+                yarn_attn_factor: None,
+                yarn_beta_fast: None,
+                yarn_beta_slow: None,
+                yarn_orig_ctx: None,
+                speculative_ngram: None,
+                speculative_draft_max: None,
             }],
             logging: LoggingConfig::default(),
             ..FlarionConfig::default()
@@ -2631,6 +2797,20 @@ vram_mb = 6000
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         }];
         let err = cfg.validate().unwrap_err();
         assert!(matches!(err, ConfigError::LazyOnlyForLocal { .. }));
@@ -2669,6 +2849,20 @@ vram_mb = 6000
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         }];
         let err = cfg.validate().unwrap_err();
         assert!(matches!(err, ConfigError::VramMbOnlyForLocal { .. }));
@@ -2808,6 +3002,20 @@ vram_mb = 6000
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         }];
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -2857,6 +3065,20 @@ vram_mb = 6000
                 dtype: None,
                 hf_token_env: None,
                 adapters: Vec::new(),
+                keep_alive_secs: None,
+                flash_attn: None,
+                swa_full: None,
+                cpu_moe: None,
+                rope_scaling_type: None,
+                rope_freq_base: None,
+                rope_freq_scale: None,
+                yarn_ext_factor: None,
+                yarn_attn_factor: None,
+                yarn_beta_fast: None,
+                yarn_beta_slow: None,
+                yarn_orig_ctx: None,
+                speculative_ngram: None,
+                speculative_draft_max: None,
             },
             ModelConfig {
                 id: "b".into(),
@@ -2887,6 +3109,20 @@ vram_mb = 6000
                 dtype: None,
                 hf_token_env: None,
                 adapters: Vec::new(),
+                keep_alive_secs: None,
+                flash_attn: None,
+                swa_full: None,
+                cpu_moe: None,
+                rope_scaling_type: None,
+                rope_freq_base: None,
+                rope_freq_scale: None,
+                yarn_ext_factor: None,
+                yarn_attn_factor: None,
+                yarn_beta_fast: None,
+                yarn_beta_slow: None,
+                yarn_orig_ctx: None,
+                speculative_ngram: None,
+                speculative_draft_max: None,
             },
             ModelConfig {
                 id: "c".into(),
@@ -2917,6 +3153,20 @@ vram_mb = 6000
                 dtype: None,
                 hf_token_env: None,
                 adapters: Vec::new(),
+                keep_alive_secs: None,
+                flash_attn: None,
+                swa_full: None,
+                cpu_moe: None,
+                rope_scaling_type: None,
+                rope_freq_base: None,
+                rope_freq_scale: None,
+                yarn_ext_factor: None,
+                yarn_attn_factor: None,
+                yarn_beta_fast: None,
+                yarn_beta_slow: None,
+                yarn_orig_ctx: None,
+                speculative_ngram: None,
+                speculative_draft_max: None,
             },
         ];
 
@@ -3111,6 +3361,20 @@ vram_mb = 6000
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         }];
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -3152,6 +3416,20 @@ vram_mb = 6000
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         }];
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -3286,6 +3564,20 @@ vram_mb = 6000
                 dtype: None,
                 hf_token_env: None,
                 adapters: Vec::new(),
+                keep_alive_secs: None,
+                flash_attn: None,
+                swa_full: None,
+                cpu_moe: None,
+                rope_scaling_type: None,
+                rope_freq_base: None,
+                rope_freq_scale: None,
+                yarn_ext_factor: None,
+                yarn_attn_factor: None,
+                yarn_beta_fast: None,
+                yarn_beta_slow: None,
+                yarn_orig_ctx: None,
+                speculative_ngram: None,
+                speculative_draft_max: None,
             }
         }
 
@@ -3352,6 +3644,20 @@ vram_mb = 6000
                 dtype: None,
                 hf_token_env: None,
                 adapters: Vec::new(),
+                keep_alive_secs: None,
+                flash_attn: None,
+                swa_full: None,
+                cpu_moe: None,
+                rope_scaling_type: None,
+                rope_freq_base: None,
+                rope_freq_scale: None,
+                yarn_ext_factor: None,
+                yarn_attn_factor: None,
+                yarn_beta_fast: None,
+                yarn_beta_slow: None,
+                yarn_orig_ctx: None,
+                speculative_ngram: None,
+                speculative_draft_max: None,
             }
         }
 
@@ -3534,6 +3840,20 @@ path = "/tmp/m.gguf"
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         };
         apply(&mut m);
         m
@@ -3734,5 +4054,234 @@ kv_cache_type_v = "f16"
         let m2 = &cfg.models[1];
         assert_eq!(m2.kv_cache_type_k, Some(KvCacheQuant::Bf16));
         assert_eq!(m2.kv_cache_type_v, Some(KvCacheQuant::F16));
+    }
+
+    #[test]
+    fn wave2_fields_default_to_none() {
+        let toml_str = r#"
+[server]
+host = "127.0.0.1"
+port = 8080
+
+[[models]]
+id = "local-m"
+backend = "local"
+path = "/tmp/model.gguf"
+"#;
+        let cfg: FlarionConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.server.keep_alive_secs, None);
+        let m = &cfg.models[0];
+        assert_eq!(m.keep_alive_secs, None);
+        assert_eq!(m.flash_attn, None);
+        assert_eq!(m.swa_full, None);
+        assert_eq!(m.cpu_moe, None);
+        assert_eq!(m.rope_scaling_type, None);
+        assert_eq!(m.rope_freq_base, None);
+        assert_eq!(m.rope_freq_scale, None);
+        assert_eq!(m.yarn_ext_factor, None);
+        assert_eq!(m.yarn_attn_factor, None);
+        assert_eq!(m.yarn_beta_fast, None);
+        assert_eq!(m.yarn_beta_slow, None);
+        assert_eq!(m.yarn_orig_ctx, None);
+        assert_eq!(m.speculative_ngram, None);
+        assert_eq!(m.speculative_draft_max, None);
+    }
+
+    #[test]
+    fn wave2_enums_and_fields_deserialize() {
+        let toml_str = r#"
+[server]
+keep_alive_secs = 120
+
+[[models]]
+id = "m1"
+backend = "local"
+path = "/tmp/m1.gguf"
+kv_cache_type_k = "iq4_nl"
+kv_cache_type_v = "q4_k"
+keep_alive_secs = 30
+flash_attn = "enabled"
+swa_full = false
+cpu_moe = true
+rope_scaling_type = "yarn"
+rope_freq_base = 1000000.0
+rope_freq_scale = 0.5
+yarn_ext_factor = 1.0
+yarn_attn_factor = 1.1
+yarn_beta_fast = 32.0
+yarn_beta_slow = 1.0
+yarn_orig_ctx = 4096
+speculative_ngram = false
+speculative_draft_max = 12
+
+[[models]]
+id = "m2"
+backend = "local"
+path = "/tmp/m2.gguf"
+kv_cache_type_k = "q5_k"
+flash_attn = "auto"
+rope_scaling_type = "linear"
+
+[[models]]
+id = "m3"
+backend = "local"
+path = "/tmp/m3.gguf"
+flash_attn = "disabled"
+rope_scaling_type = "none"
+"#;
+        let cfg: FlarionConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(cfg.server.keep_alive_secs, Some(120));
+
+        let m1 = &cfg.models[0];
+        assert_eq!(m1.kv_cache_type_k, Some(KvCacheQuant::Iq4Nl));
+        assert_eq!(m1.kv_cache_type_v, Some(KvCacheQuant::Q4K));
+        assert_eq!(m1.keep_alive_secs, Some(30));
+        assert_eq!(m1.flash_attn, Some(FlashAttnMode::Enabled));
+        assert_eq!(m1.swa_full, Some(false));
+        assert_eq!(m1.cpu_moe, Some(true));
+        assert_eq!(m1.rope_scaling_type, Some(RopeScalingMode::Yarn));
+        assert_eq!(m1.rope_freq_base, Some(1_000_000.0));
+        assert_eq!(m1.rope_freq_scale, Some(0.5));
+        assert_eq!(m1.yarn_ext_factor, Some(1.0));
+        assert_eq!(m1.yarn_attn_factor, Some(1.1));
+        assert_eq!(m1.yarn_beta_fast, Some(32.0));
+        assert_eq!(m1.yarn_beta_slow, Some(1.0));
+        assert_eq!(m1.yarn_orig_ctx, Some(4096));
+        assert_eq!(m1.speculative_ngram, Some(false));
+        assert_eq!(m1.speculative_draft_max, Some(12));
+
+        assert_eq!(cfg.models[1].kv_cache_type_k, Some(KvCacheQuant::Q5K));
+        assert_eq!(cfg.models[1].flash_attn, Some(FlashAttnMode::Auto));
+        assert_eq!(cfg.models[1].rope_scaling_type, Some(RopeScalingMode::Linear));
+
+        assert_eq!(cfg.models[2].flash_attn, Some(FlashAttnMode::Disabled));
+        assert_eq!(cfg.models[2].rope_scaling_type, Some(RopeScalingMode::None));
+    }
+
+    #[test]
+    fn validate_inherits_server_keep_alive_for_local_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, b"").unwrap();
+
+        let mut inherited = local_cfg("inherited", path.clone());
+        inherited.keep_alive_secs = None;
+        let mut override_zero = local_cfg("opt-out", path.clone());
+        override_zero.keep_alive_secs = Some(0);
+        let mut override_val = local_cfg("custom", path);
+        override_val.keep_alive_secs = Some(60);
+        let cloud = cloud_cfg("c", BackendType::Openai, Some("sk-test"));
+
+        let mut cfg = FlarionConfig {
+            server: ServerConfig {
+                keep_alive_secs: Some(300),
+                ..ServerConfig::default()
+            },
+            models: vec![inherited, override_zero, override_val, cloud],
+            ..FlarionConfig::default()
+        };
+        cfg.validate().unwrap();
+        assert_eq!(cfg.models[0].keep_alive_secs, Some(300));
+        assert_eq!(cfg.models[1].keep_alive_secs, Some(0));
+        assert_eq!(cfg.models[2].keep_alive_secs, Some(60));
+        assert_eq!(cfg.models[3].keep_alive_secs, None);
+    }
+
+    #[test]
+    fn validate_flash_attn_disabled_rejects_quantized_v_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, b"").unwrap();
+
+        // Quantized V with disabled flash_attn -> error.
+        let mut bad = local_cfg("m", path.clone());
+        bad.flash_attn = Some(FlashAttnMode::Disabled);
+        bad.kv_cache_type_v = Some(KvCacheQuant::Q8_0);
+        let mut cfg = FlarionConfig {
+            models: vec![bad],
+            ..FlarionConfig::default()
+        };
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ConfigError::FlashAttnDisabledWithQuantizedV {
+                    kv_cache_type_v: KvCacheQuant::Q8_0,
+                    ..
+                }
+            ),
+            "got: {err:?}"
+        );
+
+        // Unquantized F16/Bf16 V with disabled flash_attn -> ok.
+        for ok_q in [KvCacheQuant::F16, KvCacheQuant::Bf16] {
+            let mut ok = local_cfg("m", path.clone());
+            ok.flash_attn = Some(FlashAttnMode::Disabled);
+            ok.kv_cache_type_v = Some(ok_q);
+            let mut cfg = FlarionConfig {
+                models: vec![ok],
+                ..FlarionConfig::default()
+            };
+            cfg.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn validate_rope_and_speculative_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.gguf");
+        std::fs::write(&path, b"").unwrap();
+
+        for bad_base in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut m = local_cfg("m", path.clone());
+            m.rope_freq_base = Some(bad_base);
+            let mut cfg = FlarionConfig {
+                models: vec![m],
+                ..FlarionConfig::default()
+            };
+            assert!(
+                matches!(cfg.validate().unwrap_err(), ConfigError::InvalidRopeFreqBase { .. }),
+                "expected InvalidRopeFreqBase for {bad_base}"
+            );
+        }
+
+        for bad_scale in [0.0, -0.5, f32::NAN, f32::INFINITY] {
+            let mut m = local_cfg("m", path.clone());
+            m.rope_freq_scale = Some(bad_scale);
+            let mut cfg = FlarionConfig {
+                models: vec![m],
+                ..FlarionConfig::default()
+            };
+            assert!(
+                matches!(cfg.validate().unwrap_err(), ConfigError::InvalidRopeFreqScale { .. }),
+                "expected InvalidRopeFreqScale for {bad_scale}"
+            );
+        }
+
+        for bad_max in [0, 17, 64] {
+            let mut m = local_cfg("m", path.clone());
+            m.speculative_draft_max = Some(bad_max);
+            let mut cfg = FlarionConfig {
+                models: vec![m],
+                ..FlarionConfig::default()
+            };
+            assert!(
+                matches!(
+                    cfg.validate().unwrap_err(),
+                    ConfigError::InvalidSpeculativeDraftMax { .. }
+                ),
+                "expected InvalidSpeculativeDraftMax for {bad_max}"
+            );
+        }
+
+        let mut ok = local_cfg("m", path);
+        ok.rope_freq_base = Some(10000.0);
+        ok.rope_freq_scale = Some(0.25);
+        ok.speculative_draft_max = Some(16);
+        let mut cfg = FlarionConfig {
+            models: vec![ok],
+            ..FlarionConfig::default()
+        };
+        cfg.validate().unwrap();
     }
 }

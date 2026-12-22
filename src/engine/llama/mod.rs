@@ -53,6 +53,9 @@ pub struct LlamaBackend {
     /// Placement state: `Auto` until first successful load, then
     /// `Resolved(Placement)` for the model's lifetime.
     pub(crate) placement: Mutex<ResolvedPlacement>,
+    /// Idle TTL after which the background sweeper may unload this model.
+    /// `None` when disabled (`None`/`Some(0)`) or when `config.pin == true`.
+    keep_alive: Option<Duration>,
 }
 
 fn now_unix_ms() -> u64 {
@@ -76,6 +79,14 @@ impl LlamaBackend {
             )));
         }
         let initial_placement = ResolvedPlacement::from_gpus(&config.gpus);
+        let keep_alive = if config.pin {
+            None
+        } else {
+            config
+                .keep_alive_secs
+                .filter(|&secs| secs > 0)
+                .map(Duration::from_secs)
+        };
         Ok(Self {
             config: config.clone(),
             poisoned: Arc::new(AtomicBool::new(false)),
@@ -88,6 +99,7 @@ impl LlamaBackend {
             load_coordinator,
             evictor: OnceCell::new(),
             placement: Mutex::new(initial_placement),
+            keep_alive,
         })
     }
 
@@ -186,7 +198,7 @@ impl LlamaBackend {
                         let n = Arc::new(Notify::new());
                         *guard = LoadState::Loading(n.clone());
                         drop(guard);
-                        return self.load_as_leader(n).await;
+                        return self.load_as_leader(n).await.map(|_| ());
                     }
                 }
             };
@@ -194,7 +206,10 @@ impl LlamaBackend {
         }
     }
 
-    async fn load_as_leader(&self, notify: Arc<Notify>) -> Result<(), EngineError> {
+    async fn load_as_leader(
+        &self,
+        notify: Arc<Notify>,
+    ) -> Result<mpsc::Sender<WorkerCommand>, EngineError> {
         let _coord = self.load_coordinator.lock().await;
 
         tracing::info!(
@@ -233,12 +248,15 @@ impl LlamaBackend {
 
         match self.spawn_worker_and_send_load(&resolved).await {
             Ok(loaded) => {
+                let cmd_tx = loaded.cmd_tx.clone();
                 {
                     let mut guard = self.load_state.lock().await;
                     *guard = LoadState::Loaded(loaded);
+                    // Stamp last_used_ms before Loaded becomes visible so
+                    // unload_if_idle cannot observe Loaded with timestamp 0.
+                    self.touch_last_used();
                 }
                 notify.notify_waiters();
-                self.touch_last_used();
                 // Emit per-device reserved gauges for every device this
                 // placement touches.
                 for (gpu_id, cost) in resolved.per_device_cost(self.estimated_vram_mb) {
@@ -250,7 +268,7 @@ impl LlamaBackend {
                     "result" => "success",
                 )
                 .increment(1);
-                Ok(())
+                Ok(cmd_tx)
             }
             Err(e) => {
                 self.scheduler.release(&self.config.id, resolved.gpus());
@@ -366,30 +384,34 @@ impl LlamaBackend {
     }
 
     /// Request-path entry point. Returns an RAII guard that keeps
-    /// `in_flight > 0` for the duration of the request, preventing the
-    /// model from being chosen as an eviction victim while in use.
-    /// Acquires `in_flight` under `load_state` lock for atomicity with
-    /// `unload`'s busy check (Task 13).
-    pub(crate) async fn ensure_loaded_for_request(
+    /// `in_flight > 0` for the duration of the request (preventing the model
+    /// from being chosen as an eviction victim while in use) together with a
+    /// cloned `WorkerCommand` sender — acquiring `load_state` and checking
+    /// `poisoned`/`draining` only once per request.
+    async fn ensure_loaded_for_request(
         &self,
-    ) -> Result<InFlightGuard, EngineError> {
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(EngineError::BackendPoisoned);
-        }
-        if self.draining.load(Ordering::Acquire) {
-            return Err(EngineError::BackendDraining);
-        }
-
+    ) -> Result<(InFlightGuard, mpsc::Sender<WorkerCommand>), EngineError> {
         loop {
+            if self.poisoned.load(Ordering::Acquire) {
+                return Err(EngineError::BackendPoisoned);
+            }
+            if self.draining.load(Ordering::Acquire) {
+                return Err(EngineError::BackendDraining);
+            }
+
             let notify = {
                 let mut guard = self.load_state.lock().await;
                 match &*guard {
-                    LoadState::Loaded(_) => {
-                        // Bump in_flight while still holding the state lock
-                        // so unload's in_flight check (Task 13) can't race.
+                    LoadState::Loaded(loaded) => {
+                        // Bump in_flight and clone cmd_tx while still holding
+                        // the state lock so unload/unload_if_idle can't race.
                         self.in_flight.fetch_add(1, Ordering::Release);
                         self.touch_last_used();
-                        return Ok(InFlightGuard::new(self.in_flight.clone()));
+                        let tx = loaded.cmd_tx.clone();
+                        return Ok((
+                            InFlightGuard::new(self.in_flight.clone(), self.last_used_ms.clone()),
+                            tx,
+                        ));
                     }
                     LoadState::Loading(n) => n.clone(),
                     LoadState::Unloaded => {
@@ -404,158 +426,64 @@ impl LlamaBackend {
         }
     }
 
-    /// Variant of `load_as_leader` that returns an `InFlightGuard` on success
-    /// (so the request caller observes `in_flight >= 1` continuously from
-    /// the moment the load begins until the request drops its guard).
+    /// Variant of `load_as_leader` that returns `(InFlightGuard, cmd_tx)` on
+    /// success (so the request caller observes `in_flight >= 1` continuously
+    /// from the moment the load begins until the request drops its guard).
     async fn load_as_leader_for_request(
         &self,
         notify: Arc<Notify>,
-    ) -> Result<InFlightGuard, EngineError> {
+    ) -> Result<(InFlightGuard, mpsc::Sender<WorkerCommand>), EngineError> {
         // Loading sentinel: keep in_flight > 0 while the load is in progress
         // so pick_eviction_candidates won't pick this not-yet-loaded model.
         self.in_flight.fetch_add(1, Ordering::Release);
-        let sentinel = InFlightGuard::new(self.in_flight.clone());
+        let sentinel = InFlightGuard::new(self.in_flight.clone(), self.last_used_ms.clone());
 
-        match self.load_as_leader(notify).await {
-            Ok(()) => {
-                // Transfer ownership: forget the sentinel (avoiding its Drop
-                // decrement) and hand the caller a fresh guard. Net effect:
-                // in_flight stays at +1, caller's guard decrements on drop.
-                std::mem::forget(sentinel);
-                Ok(InFlightGuard::new(self.in_flight.clone()))
+        let cmd_tx = self.load_as_leader(notify).await?;
+        Ok((sentinel, cmd_tx))
+    }
+
+    /// Unload the model if it is currently loaded, has no in-flight requests,
+    /// and has been idle for at least `max_idle` (matching Ollama's
+    /// `keep_alive` TTL behavior).
+    ///
+    /// Returns `Ok(true)` if the model was unloaded, or `Ok(false)` if it is
+    /// pinned, draining, already unloaded, currently loading, busy with
+    /// in-flight requests, or used more recently than `max_idle`.
+    pub async fn unload_if_idle(&self, max_idle: Duration) -> Result<bool, EngineError> {
+        if self.config.pin || self.draining.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let loaded = {
+            let mut guard = self.load_state.lock().await;
+            if self.draining.load(Ordering::Acquire) || self.in_flight.load(Ordering::Acquire) > 0
+            {
+                return Ok(false);
             }
-            Err(e) => {
-                drop(sentinel);
-                Err(e)
-            }
-        }
-    }
-
-    /// Snapshot helper for chat_completion paths: clones the current cmd_tx
-    /// if Loaded. Does NOT bump `in_flight` (Task 12 adds a request-path
-    /// wrapper that does so atomically).
-    async fn cmd_tx(&self) -> Result<mpsc::Sender<WorkerCommand>, EngineError> {
-        if self.poisoned.load(Ordering::Acquire) {
-            return Err(EngineError::BackendPoisoned);
-        }
-        if self.draining.load(Ordering::Acquire) {
-            return Err(EngineError::BackendDraining);
-        }
-        let guard = self.load_state.lock().await;
-        match &*guard {
-            LoadState::Loaded(loaded) => Ok(loaded.cmd_tx.clone()),
-            LoadState::Loading(_) | LoadState::Unloaded => Err(EngineError::InferenceFailed(
-                "worker not ready (ensure_loaded should run first)".into(),
-            )),
-        }
-    }
-}
-
-pub(crate) struct InFlightGuard {
-    counter: Arc<AtomicU32>,
-}
-
-impl InFlightGuard {
-    fn new(counter: Arc<AtomicU32>) -> Self {
-        Self { counter }
-    }
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::Release);
-    }
-}
-
-#[async_trait]
-impl InferenceBackend for LlamaBackend {
-    async fn load(&self) -> Result<(), EngineError> {
-        self.ensure_loaded().await
-    }
-
-    async fn chat_completion(
-        &self,
-        request: ChatCompletionRequest,
-    ) -> Result<ChatCompletionResponse, EngineError> {
-        let _guard = self.ensure_loaded_for_request().await?;
-        let cmd_tx = self.cmd_tx().await?;
-        let (ack_tx, ack_rx) = oneshot::channel();
-        cmd_tx
-            .send(WorkerCommand::Chat {
-                request,
-                ack: ack_tx,
-            })
-            .await
-            .map_err(|_| EngineError::BackendPoisoned)?;
-        ack_rx.await.map_err(|_| EngineError::BackendPoisoned)?
-    }
-
-    async fn chat_completion_stream(
-        &self,
-        request: ChatCompletionRequest,
-        tx: mpsc::Sender<ChatCompletionChunk>,
-    ) -> Result<(), EngineError> {
-        let _guard = self.ensure_loaded_for_request().await?;
-        let cmd_tx = self.cmd_tx().await?;
-        let (done_tx, done_rx) = oneshot::channel();
-        cmd_tx
-            .send(WorkerCommand::ChatStream {
-                request,
-                chunks: tx,
-                done: done_tx,
-            })
-            .await
-            .map_err(|_| EngineError::BackendPoisoned)?;
-        done_rx.await.map_err(|_| EngineError::BackendPoisoned)?
-    }
-
-    fn model_info(&self) -> ModelInfo {
-        let loaded = !self.poisoned.load(Ordering::Acquire) && {
-            // try_lock keeps model_info non-blocking.
-            match self.load_state.try_lock() {
-                Ok(g) => matches!(&*g, LoadState::Loaded(_)),
-                Err(_) => false, // contended; report not-loaded
-            }
-        };
-        ModelInfo {
-            id: self.config.id.clone(),
-            context_size: self.config.context_size,
-            loaded,
-            provider: "local".into(),
-        }
-    }
-
-    fn provider(&self) -> &'static str {
-        "local"
-    }
-
-    fn max_tokens_cap(&self) -> u32 {
-        self.config.max_tokens_cap.unwrap_or(8192)
-    }
-
-    async fn bind_evictor(&self, evictor: Weak<dyn Evictor>) {
-        let _ = self.evictor.set(evictor);
-    }
-
-    async fn unload(&self) -> Result<(), EngineError> {
-        let mut guard = self.load_state.lock().await;
-        if self.in_flight.load(Ordering::Acquire) > 0 {
-            return Err(EngineError::BackendBusy);
-        }
-
-        let loaded = match &mut *guard {
-            LoadState::Loaded(_) => {
-                if let LoadState::Loaded(l) = std::mem::replace(&mut *guard, LoadState::Unloaded) {
+            match &*guard {
+                LoadState::Unloaded | LoadState::Loading(_) => return Ok(false),
+                LoadState::Loaded(_) => {
+                    let last_used = self.last_used_ms.load(Ordering::Acquire);
+                    let elapsed_ms = now_unix_ms().saturating_sub(last_used);
+                    let max_idle_ms = max_idle.as_millis().min(u64::MAX as u128) as u64;
+                    if elapsed_ms < max_idle_ms {
+                        return Ok(false);
+                    }
+                    let LoadState::Loaded(l) = std::mem::replace(&mut *guard, LoadState::Unloaded)
+                    else {
+                        unreachable!()
+                    };
                     l
-                } else {
-                    unreachable!()
                 }
             }
-            LoadState::Unloaded => return Ok(()),
-            LoadState::Loading(_) => return Err(EngineError::BackendBusy),
         };
-        drop(guard);
 
+        self.teardown_loaded(loaded, "idle_ttl").await;
+        Ok(true)
+    }
+
+    /// Stop the worker thread, join it, release scheduler reservations, and
+    /// reset auto-placed models back to `Auto`.
+    async fn teardown_loaded(&self, loaded: LoadedState, reason: &'static str) {
         // Shutdown sequence: send, await ack with timeout, join worker.
         let (ack_tx, ack_rx) = oneshot::channel();
         let send_ok = loaded
@@ -603,7 +531,130 @@ impl InferenceBackend for LlamaBackend {
             "result" => "success",
         )
         .increment(1);
-        tracing::info!(model_id = %self.config.id, "model unloaded");
+        tracing::info!(model_id = %self.config.id, reason, "model unloaded");
+    }
+}
+
+pub(crate) struct InFlightGuard {
+    counter: Arc<AtomicU32>,
+    last_used_ms: Arc<AtomicU64>,
+}
+
+impl InFlightGuard {
+    fn new(counter: Arc<AtomicU32>, last_used_ms: Arc<AtomicU64>) -> Self {
+        Self {
+            counter,
+            last_used_ms,
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        // Record completion timestamp before releasing in_flight so
+        // unload_if_idle observing in_flight == 0 sees the completion time.
+        self.last_used_ms.store(now_unix_ms(), Ordering::Release);
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[async_trait]
+impl InferenceBackend for LlamaBackend {
+    async fn load(&self) -> Result<(), EngineError> {
+        self.ensure_loaded().await
+    }
+
+    async fn chat_completion(
+        &self,
+        request: ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, EngineError> {
+        let (_guard, cmd_tx) = self.ensure_loaded_for_request().await?;
+        let (ack_tx, ack_rx) = oneshot::channel();
+        cmd_tx
+            .send(WorkerCommand::Chat {
+                request,
+                ack: ack_tx,
+            })
+            .await
+            .map_err(|_| EngineError::BackendPoisoned)?;
+        ack_rx.await.map_err(|_| EngineError::BackendPoisoned)?
+    }
+
+    async fn chat_completion_stream(
+        &self,
+        request: ChatCompletionRequest,
+        tx: mpsc::Sender<ChatCompletionChunk>,
+    ) -> Result<(), EngineError> {
+        let (_guard, cmd_tx) = self.ensure_loaded_for_request().await?;
+        let (done_tx, done_rx) = oneshot::channel();
+        cmd_tx
+            .send(WorkerCommand::ChatStream {
+                request,
+                chunks: tx,
+                done: done_tx,
+            })
+            .await
+            .map_err(|_| EngineError::BackendPoisoned)?;
+        done_rx.await.map_err(|_| EngineError::BackendPoisoned)?
+    }
+
+    fn model_info(&self) -> ModelInfo {
+        let loaded = !self.poisoned.load(Ordering::Acquire) && {
+            // try_lock keeps model_info non-blocking.
+            match self.load_state.try_lock() {
+                Ok(g) => matches!(&*g, LoadState::Loaded(_)),
+                Err(_) => false, // contended; report not-loaded
+            }
+        };
+        ModelInfo {
+            id: self.config.id.clone(),
+            context_size: self.config.context_size,
+            loaded,
+            provider: "local".into(),
+        }
+    }
+
+    fn provider(&self) -> &'static str {
+        "local"
+    }
+
+    fn max_tokens_cap(&self) -> u32 {
+        self.config.max_tokens_cap.unwrap_or(8192)
+    }
+
+    async fn bind_evictor(&self, evictor: Weak<dyn Evictor>) {
+        let _ = self.evictor.set(evictor);
+    }
+
+    fn idle_keep_alive(&self) -> Option<Duration> {
+        self.keep_alive
+    }
+
+    async fn unload_if_idle(&self, max_idle: Duration) -> Result<bool, EngineError> {
+        LlamaBackend::unload_if_idle(self, max_idle).await
+    }
+
+    async fn unload(&self) -> Result<(), EngineError> {
+        let loaded = {
+            let mut guard = self.load_state.lock().await;
+            if self.in_flight.load(Ordering::Acquire) > 0 {
+                return Err(EngineError::BackendBusy);
+            }
+
+            match &*guard {
+                LoadState::Loaded(_) => {
+                    let LoadState::Loaded(l) = std::mem::replace(&mut *guard, LoadState::Unloaded)
+                    else {
+                        unreachable!()
+                    };
+                    l
+                }
+                LoadState::Unloaded => return Ok(()),
+                LoadState::Loading(_) => return Err(EngineError::BackendBusy),
+            }
+        };
+
+        self.teardown_loaded(loaded, "unload").await;
         Ok(())
     }
 
@@ -698,6 +749,20 @@ mod tests {
             dtype: None,
             hf_token_env: None,
             adapters: Vec::new(),
+            keep_alive_secs: None,
+            flash_attn: None,
+            swa_full: None,
+            cpu_moe: None,
+            rope_scaling_type: None,
+            rope_freq_base: None,
+            rope_freq_scale: None,
+            yarn_ext_factor: None,
+            yarn_attn_factor: None,
+            yarn_beta_fast: None,
+            yarn_beta_slow: None,
+            yarn_orig_ctx: None,
+            speculative_ngram: None,
+            speculative_draft_max: None,
         }
     }
 
@@ -1375,5 +1440,268 @@ mod tests {
             ResolvedPlacement::Resolved(Placement::SingleDevice(n)) => assert_eq!(*n, 1),
             other => panic!("got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn ensure_loaded_for_request_returns_usable_cmd_tx_and_updates_last_used_on_drop() {
+        let backend = LlamaBackend::new(
+            &test_config(),
+            crate::engine::scheduling::Scheduler::new(vec![0]),
+            0,
+            Arc::new(tokio::sync::Mutex::new(())),
+        )
+        .unwrap();
+        let mut rx = {
+            let (dummy_tx, rx) = tokio::sync::mpsc::channel(2);
+            let mut guard = backend.load_state.lock().await;
+            *guard = LoadState::Loaded(LoadedState {
+                cmd_tx: dummy_tx,
+                worker_handle: None,
+            });
+            rx
+        };
+
+        let (guard, cmd_tx) = backend.ensure_loaded_for_request().await.unwrap();
+        assert_eq!(backend.in_flight.load(Ordering::Acquire), 1);
+        let (ack_tx, _ack_rx) = oneshot::channel();
+        cmd_tx
+            .send(WorkerCommand::Shutdown { ack: ack_tx })
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            WorkerCommand::Shutdown { .. }
+        ));
+
+        let before_drop = backend.last_used_ms.load(Ordering::Acquire);
+        std::thread::sleep(Duration::from_millis(2));
+        drop(guard);
+        let after_drop = backend.last_used_ms.load(Ordering::Acquire);
+        assert_eq!(backend.in_flight.load(Ordering::Acquire), 0);
+        assert!(after_drop > before_drop, "before={before_drop} after={after_drop}");
+    }
+
+    #[tokio::test]
+    async fn unload_if_idle_when_unloaded_returns_false() {
+        let backend = LlamaBackend::new(
+            &test_config(),
+            crate::engine::scheduling::Scheduler::new(vec![0]),
+            0,
+            Arc::new(tokio::sync::Mutex::new(())),
+        )
+        .unwrap();
+        let unloaded = backend.unload_if_idle(Duration::ZERO).await.unwrap();
+        assert!(!unloaded);
+    }
+
+    #[tokio::test]
+    async fn unload_if_idle_when_loading_returns_false() {
+        let backend = LlamaBackend::new(
+            &test_config(),
+            crate::engine::scheduling::Scheduler::new(vec![0]),
+            0,
+            Arc::new(tokio::sync::Mutex::new(())),
+        )
+        .unwrap();
+        {
+            let mut guard = backend.load_state.lock().await;
+            *guard = LoadState::Loading(Arc::new(Notify::new()));
+        }
+        let unloaded = backend.unload_if_idle(Duration::ZERO).await.unwrap();
+        assert!(!unloaded);
+        let guard = backend.load_state.lock().await;
+        assert!(matches!(&*guard, LoadState::Loading(_)));
+    }
+
+    #[tokio::test]
+    async fn unload_if_idle_when_active_within_ttl_returns_false() {
+        let backend = LlamaBackend::new(
+            &test_config(),
+            crate::engine::scheduling::Scheduler::new(vec![0]),
+            0,
+            Arc::new(tokio::sync::Mutex::new(())),
+        )
+        .unwrap();
+        {
+            let (dummy_tx, _rx) = tokio::sync::mpsc::channel(1);
+            let mut guard = backend.load_state.lock().await;
+            *guard = LoadState::Loaded(LoadedState {
+                cmd_tx: dummy_tx,
+                worker_handle: None,
+            });
+            backend.touch_last_used();
+        }
+        let unloaded = backend
+            .unload_if_idle(Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert!(!unloaded);
+        let guard = backend.load_state.lock().await;
+        assert!(matches!(&*guard, LoadState::Loaded(_)));
+    }
+
+    #[tokio::test]
+    async fn unload_if_idle_when_busy_returns_false() {
+        let backend = LlamaBackend::new(
+            &test_config(),
+            crate::engine::scheduling::Scheduler::new(vec![0]),
+            0,
+            Arc::new(tokio::sync::Mutex::new(())),
+        )
+        .unwrap();
+        {
+            let (dummy_tx, _rx) = tokio::sync::mpsc::channel(1);
+            let mut guard = backend.load_state.lock().await;
+            *guard = LoadState::Loaded(LoadedState {
+                cmd_tx: dummy_tx,
+                worker_handle: None,
+            });
+        }
+        // Old timestamp, yet in_flight == 1 must prevent unloading.
+        backend
+            .last_used_ms
+            .store(now_unix_ms().saturating_sub(10_000), Ordering::Release);
+        backend.in_flight.store(1, Ordering::Release);
+
+        let unloaded = backend
+            .unload_if_idle(Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert!(!unloaded);
+        let guard = backend.load_state.lock().await;
+        assert!(matches!(&*guard, LoadState::Loaded(_)));
+    }
+
+    #[tokio::test]
+    async fn unload_if_idle_when_idle_past_ttl_unloads_and_releases() {
+        use crate::engine::backend::Evictor;
+        use crate::engine::scheduling::Scheduler;
+
+        struct NoopEvictor;
+        #[async_trait]
+        impl Evictor for NoopEvictor {
+            async fn unload(&self, _id: &str) -> Result<(), EngineError> {
+                Ok(())
+            }
+        }
+
+        let sched = Scheduler::new(vec![10_000]);
+        let coord = Arc::new(tokio::sync::Mutex::new(()));
+        let evictor: Arc<dyn Evictor> = Arc::new(NoopEvictor);
+
+        let mut cfg = test_config();
+        cfg.id = "idle_model".into();
+        cfg.lazy = true;
+        let backend = LlamaBackend::new(&cfg, sched.clone(), 2_000, coord).unwrap();
+        backend.bind_evictor(Arc::downgrade(&evictor)).await;
+        backend.try_reserve_with_eviction().await.unwrap();
+        assert_eq!(sched.set(0).unwrap().total_reserved_mb(), 2_000);
+
+        {
+            let (dummy_tx, _rx) = tokio::sync::mpsc::channel(1);
+            let mut guard = backend.load_state.lock().await;
+            *guard = LoadState::Loaded(LoadedState {
+                cmd_tx: dummy_tx,
+                worker_handle: None,
+            });
+        }
+        backend
+            .last_used_ms
+            .store(now_unix_ms().saturating_sub(500), Ordering::Release);
+
+        let unloaded = backend
+            .unload_if_idle(Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert!(unloaded);
+        assert_eq!(sched.set(0).unwrap().total_reserved_mb(), 0);
+        let guard = backend.load_state.lock().await;
+        assert!(matches!(&*guard, LoadState::Unloaded));
+    }
+
+    #[test]
+    fn idle_keep_alive_resolves_from_config_and_pin() {
+        let mk = |keep_alive_secs: Option<u64>, pin: bool| {
+            let mut cfg = test_config();
+            cfg.keep_alive_secs = keep_alive_secs;
+            cfg.pin = pin;
+            LlamaBackend::new(
+                &cfg,
+                crate::engine::scheduling::Scheduler::new(vec![0]),
+                0,
+                Arc::new(tokio::sync::Mutex::new(())),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(mk(None, false).idle_keep_alive(), None);
+        assert_eq!(mk(Some(0), false).idle_keep_alive(), None);
+        assert_eq!(
+            mk(Some(30), false).idle_keep_alive(),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(mk(Some(30), true).idle_keep_alive(), None);
+    }
+
+    #[tokio::test]
+    async fn pinned_model_never_unloads_if_idle() {
+        let mut cfg = test_config();
+        cfg.pin = true;
+        cfg.keep_alive_secs = Some(5);
+        let backend = LlamaBackend::new(
+            &cfg,
+            crate::engine::scheduling::Scheduler::new(vec![0]),
+            0,
+            Arc::new(tokio::sync::Mutex::new(())),
+        )
+        .unwrap();
+        assert_eq!(backend.idle_keep_alive(), None);
+
+        {
+            let (dummy_tx, _rx) = tokio::sync::mpsc::channel(1);
+            let mut guard = backend.load_state.lock().await;
+            *guard = LoadState::Loaded(LoadedState {
+                cmd_tx: dummy_tx,
+                worker_handle: None,
+            });
+        }
+        backend
+            .last_used_ms
+            .store(now_unix_ms().saturating_sub(60_000), Ordering::Release);
+
+        let unloaded = backend.unload_if_idle(Duration::ZERO).await.unwrap();
+        assert!(!unloaded);
+        let guard = backend.load_state.lock().await;
+        assert!(matches!(&*guard, LoadState::Loaded(_)));
+    }
+
+    #[tokio::test]
+    async fn draining_model_never_unloads_if_idle() {
+        let mut cfg = test_config();
+        cfg.keep_alive_secs = Some(5);
+        let backend = LlamaBackend::new(
+            &cfg,
+            crate::engine::scheduling::Scheduler::new(vec![0]),
+            0,
+            Arc::new(tokio::sync::Mutex::new(())),
+        )
+        .unwrap();
+        {
+            let (dummy_tx, _rx) = tokio::sync::mpsc::channel(1);
+            let mut guard = backend.load_state.lock().await;
+            *guard = LoadState::Loaded(LoadedState {
+                cmd_tx: dummy_tx,
+                worker_handle: None,
+            });
+        }
+        backend
+            .last_used_ms
+            .store(now_unix_ms().saturating_sub(60_000), Ordering::Release);
+        backend.draining.store(true, Ordering::Release);
+
+        let unloaded = backend.unload_if_idle(Duration::ZERO).await.unwrap();
+        assert!(!unloaded);
+        let guard = backend.load_state.lock().await;
+        assert!(matches!(&*guard, LoadState::Loaded(_)));
     }
 }

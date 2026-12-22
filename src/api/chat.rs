@@ -212,11 +212,12 @@ pub async fn chat_completions(
 
         let saw_finish = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw_finish_w = saw_finish.clone();
+        let mut encoder = FastSseChunkEncoder::new();
         let stream = ReceiverStream::new(rx).map(move |chunk| {
             if chunk.choices.iter().any(|c| c.finish_reason.is_some()) {
                 saw_finish_w.store(true, std::sync::atomic::Ordering::Release);
             }
-            match serde_json::to_string(&chunk) {
+            match encoder.encode(&chunk) {
                 Ok(data) => Ok::<_, Infallible>(Event::default().data(data)),
                 Err(e) => {
                     // Serialization failure is a bug in our own types; emit
@@ -432,6 +433,101 @@ fn insert_trace_headers(out: &mut HeaderMap, trace: &RouteTrace, direct_id: &str
     }
 }
 
+const SSE_FAST_SUFFIX: &[u8] = br#"},"finish_reason":null}]}"#;
+
+/// Encodes OpenAI-format SSE chunks using a cached JSON prefix for the common
+/// single-choice content delta path (`choices.len() == 1`, `delta.role.is_none()`,
+/// `finish_reason.is_none()`, `delta.content.is_some()`). Only `delta.content` is
+/// serialized per token via `serde_json::to_writer`, guaranteeing byte-for-byte
+/// identical JSON escaping while avoiding full struct traversal. Role, final, and
+/// multi-choice chunks fall back to `serde_json::to_string`.
+struct FastSseChunkEncoder {
+    id: String,
+    object: String,
+    created: i64,
+    model: String,
+    choice_index: u32,
+    prefix: Vec<u8>,
+    has_cached: bool,
+}
+
+impl FastSseChunkEncoder {
+    fn new() -> Self {
+        Self {
+            id: String::new(),
+            object: String::new(),
+            created: 0,
+            model: String::new(),
+            choice_index: 0,
+            prefix: Vec::new(),
+            has_cached: false,
+        }
+    }
+
+    fn update_prefix(
+        &mut self,
+        chunk: &ChatCompletionChunk,
+        choice_index: u32,
+    ) -> Result<(), serde_json::Error> {
+        let mut p = Vec::with_capacity(
+            64 + chunk.id.len() + chunk.object.len() + chunk.model.len(),
+        );
+        p.extend_from_slice(br#"{"id":"#);
+        serde_json::to_writer(&mut p, &chunk.id)?;
+        p.extend_from_slice(br#","object":"#);
+        serde_json::to_writer(&mut p, &chunk.object)?;
+        p.extend_from_slice(br#","created":"#);
+        serde_json::to_writer(&mut p, &chunk.created)?;
+        p.extend_from_slice(br#","model":"#);
+        serde_json::to_writer(&mut p, &chunk.model)?;
+        p.extend_from_slice(br#","choices":[{"index":"#);
+        serde_json::to_writer(&mut p, &choice_index)?;
+        p.extend_from_slice(br#","delta":{"content":"#);
+
+        self.prefix = p;
+        self.id.clear();
+        self.id.push_str(&chunk.id);
+        self.object.clear();
+        self.object.push_str(&chunk.object);
+        self.created = chunk.created;
+        self.model.clear();
+        self.model.push_str(&chunk.model);
+        self.choice_index = choice_index;
+        self.has_cached = true;
+        Ok(())
+    }
+
+    fn encode(&mut self, chunk: &ChatCompletionChunk) -> Result<String, serde_json::Error> {
+        if chunk.choices.len() != 1 {
+            return serde_json::to_string(chunk);
+        }
+        let choice = &chunk.choices[0];
+        if choice.delta.role.is_some() || choice.finish_reason.is_some() {
+            return serde_json::to_string(chunk);
+        }
+        let Some(content) = choice.delta.content.as_deref() else {
+            return serde_json::to_string(chunk);
+        };
+
+        if !self.has_cached
+            || self.created != chunk.created
+            || self.choice_index != choice.index
+            || self.id != chunk.id
+            || self.object != chunk.object
+            || self.model != chunk.model
+        {
+            self.update_prefix(chunk, choice.index)?;
+        }
+
+        let mut out =
+            Vec::with_capacity(self.prefix.len() + content.len() + SSE_FAST_SUFFIX.len() + 2);
+        out.extend_from_slice(&self.prefix);
+        serde_json::to_writer(&mut out, content)?;
+        out.extend_from_slice(SSE_FAST_SUFFIX);
+        Ok(String::from_utf8(out).expect("JSON output from ASCII literals and serde_json is valid UTF-8"))
+    }
+}
+
 #[cfg(test)]
 mod admin_emission_tests {
     use super::*;
@@ -532,5 +628,154 @@ mod admin_emission_tests {
         assert!(matches!(events.last(), Some(crate::admin::types::RequestEvent::Completed { .. })),
             "last event: {:?}", events.last());
         assert_eq!(admin.tracker.in_flight("m"), 0, "counter must be balanced");
+    }
+}
+
+#[cfg(test)]
+mod fast_sse_encoder_tests {
+    use super::*;
+    use crate::api::types::{ChatCompletionChunkChoice, ChatDelta};
+
+    fn content_chunk(id: &str, model: &str, created: i64, index: u32, content: &str) -> ChatCompletionChunk {
+        ChatCompletionChunk {
+            id: id.into(),
+            object: "chat.completion.chunk".into(),
+            created,
+            model: model.into(),
+            choices: vec![ChatCompletionChunkChoice {
+                index,
+                delta: ChatDelta {
+                    role: None,
+                    content: Some(content.into()),
+                },
+                finish_reason: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn matches_serde_for_ascii_escapes_and_unicode() {
+        let mut enc = FastSseChunkEncoder::new();
+        let samples = [
+            "",
+            "hello world",
+            "quote: \"hi\"",
+            "backslash: \\path\\to\\file",
+            "newlines:\n\r\t\x08\x0c\x00\x1f",
+            "slash: a/b/c",
+            "unicode: café 日本語 🚀 \u{2028}\u{2029}",
+        ];
+        for s in samples {
+            let chunk = content_chunk("chatcmpl-1", "qwen2.5-0.5b", 1_700_000_000, 0, s);
+            let fast = enc.encode(&chunk).unwrap();
+            let expected = serde_json::to_string(&chunk).unwrap();
+            assert_eq!(fast, expected, "mismatch for content {s:?}");
+        }
+    }
+
+    #[test]
+    fn refreshes_prefix_when_metadata_or_index_changes() {
+        let mut enc = FastSseChunkEncoder::new();
+        let chunks = [
+            content_chunk("chatcmpl-1", "model-a", 100, 0, "first"),
+            content_chunk("chatcmpl-2", "model-a", 100, 0, "new-id"),
+            content_chunk("chatcmpl-2", "model-\"quoted\"\\b", 101, 2, "new-meta"),
+            ChatCompletionChunk {
+                id: "chatcmpl-3".into(),
+                object: "custom.chunk".into(),
+                created: -5,
+                model: "m".into(),
+                choices: vec![ChatCompletionChunkChoice {
+                    index: 0,
+                    delta: ChatDelta {
+                        role: None,
+                        content: Some("custom-obj".into()),
+                    },
+                    finish_reason: None,
+                }],
+            },
+        ];
+        for chunk in chunks {
+            assert_eq!(
+                enc.encode(&chunk).unwrap(),
+                serde_json::to_string(&chunk).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn falls_back_for_role_final_empty_delta_and_multi_choice_chunks() {
+        let mut enc = FastSseChunkEncoder::new();
+        let fallbacks = [
+            // Role-only opening chunk
+            ChatCompletionChunk {
+                id: "chatcmpl-1".into(),
+                object: "chat.completion.chunk".into(),
+                created: 100,
+                model: "m".into(),
+                choices: vec![ChatCompletionChunkChoice {
+                    index: 0,
+                    delta: ChatDelta { role: Some("assistant".into()), content: None },
+                    finish_reason: None,
+                }],
+            },
+            // Role + content chunk
+            ChatCompletionChunk {
+                id: "chatcmpl-1".into(),
+                object: "chat.completion.chunk".into(),
+                created: 100,
+                model: "m".into(),
+                choices: vec![ChatCompletionChunkChoice {
+                    index: 0,
+                    delta: ChatDelta { role: Some("assistant".into()), content: Some("hi".into()) },
+                    finish_reason: None,
+                }],
+            },
+            // Final chunk with finish_reason
+            ChatCompletionChunk {
+                id: "chatcmpl-1".into(),
+                object: "chat.completion.chunk".into(),
+                created: 100,
+                model: "m".into(),
+                choices: vec![ChatCompletionChunkChoice {
+                    index: 0,
+                    delta: ChatDelta { role: None, content: None },
+                    finish_reason: Some("stop".into()),
+                }],
+            },
+            // Multi-choice chunk
+            ChatCompletionChunk {
+                id: "chatcmpl-1".into(),
+                object: "chat.completion.chunk".into(),
+                created: 100,
+                model: "m".into(),
+                choices: vec![
+                    ChatCompletionChunkChoice {
+                        index: 0,
+                        delta: ChatDelta { role: None, content: Some("a".into()) },
+                        finish_reason: None,
+                    },
+                    ChatCompletionChunkChoice {
+                        index: 1,
+                        delta: ChatDelta { role: None, content: Some("b".into()) },
+                        finish_reason: None,
+                    },
+                ],
+            },
+            // Empty choices
+            ChatCompletionChunk {
+                id: "chatcmpl-1".into(),
+                object: "chat.completion.chunk".into(),
+                created: 100,
+                model: "m".into(),
+                choices: vec![],
+            },
+        ];
+        for chunk in fallbacks {
+            assert_eq!(
+                enc.encode(&chunk).unwrap(),
+                serde_json::to_string(&chunk).unwrap()
+            );
+        }
     }
 }
