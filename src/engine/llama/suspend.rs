@@ -91,7 +91,7 @@ impl StateBudget {
     pub(super) fn reserve(self: &Arc<Self>, bytes: usize) -> Option<StatePermit> {
         let bytes = bytes as u64;
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|&total| total <= self.max)
             })
             .ok()?;
