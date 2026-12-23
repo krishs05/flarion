@@ -166,6 +166,7 @@ fn build_token_chunk(id: &str, created: i64, model: &str, text: &str) -> ChatCom
             delta: ChatDelta {
                 role: None,
                 content: Some(text.to_owned()),
+                ..Default::default()
             },
             finish_reason: None,
         }],
@@ -198,6 +199,7 @@ fn handle_chat<M: ModelAdapter>(
             message: ChatMessage {
                 role: "assistant".into(),
                 content: result.text,
+                ..Default::default()
             },
             finish_reason: result.finish_reason.as_str().to_owned(),
         }],
@@ -237,6 +239,7 @@ fn handle_chat_stream<M: ModelAdapter>(
             delta: ChatDelta {
                 role: Some("assistant".into()),
                 content: None,
+                ..Default::default()
             },
             finish_reason: None,
         }],
@@ -289,6 +292,7 @@ fn handle_chat_stream<M: ModelAdapter>(
                 delta: ChatDelta {
                     role: None,
                     content: None,
+                    ..Default::default()
                 },
                 finish_reason: Some(result.finish_reason.as_str().to_owned()),
             }],
@@ -449,6 +453,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
@@ -507,6 +512,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "go".into(),
+                ..Default::default()
             }],
             stream: true,
             temperature: 0.7,
@@ -581,6 +587,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "go".into(),
+                ..Default::default()
             }],
             stream: true,
             temperature: 0.7,
@@ -651,6 +658,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: tag.into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
@@ -724,6 +732,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
@@ -773,6 +782,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
@@ -826,6 +836,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: true,
             temperature: 0.7,
@@ -887,6 +898,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,

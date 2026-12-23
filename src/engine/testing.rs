@@ -99,6 +99,7 @@ impl MockBackend {
                         message: ChatMessage {
                             role: "assistant".into(),
                             content: text.to_string(),
+                            ..Default::default()
                         },
                         finish_reason: "stop".into(),
                     }],
@@ -346,6 +347,7 @@ fn chunk(
             delta: ChatDelta {
                 role: None,
                 content: content.map(String::from),
+                ..Default::default()
             },
             finish_reason: finish.map(String::from),
         }],
@@ -365,6 +367,7 @@ mod self_tests {
             messages: vec![ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,

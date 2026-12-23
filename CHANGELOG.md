@@ -2,6 +2,22 @@
 
 All notable changes to Flarion. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow SemVer-ish pre-1.0 rules (minor = feature add, patch = fix).
 
+## Unreleased
+
+### Added
+
+- **Tool calling** for local models, OpenAI-compatible upstreams and Anthropic, streaming included.
+- `stop` as a string, content part lists, `null` for defaults, `max_completion_tokens`, `frequency_penalty`, `presence_penalty`, the `developer` role and `stream_options.include_usage`.
+
+### Changed
+
+- Parameters that cannot be honored get a `400` instead of being ignored. Malformed JSON bodies get an OpenAI-style error body.
+
+### Fixed
+
+- Cloud streams that break off or report an error no longer end in a clean `[DONE]`.
+- Streamed requests are recorded with their real token counts instead of 0.
+
 ## 0.11.0 — 2026-04-19
 
 Completes the headless CLI surface and adds the branded splash banner and chat subcommand. No breaking changes from 0.10.0.

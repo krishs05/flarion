@@ -1115,7 +1115,7 @@ impl ModelAdapter for LlamaAdapter {
             .as_mut()
             .ok_or_else(|| EngineError::InferenceFailed("model not loaded".into()))?;
 
-        let tokens = state.formatter.prompt_tokens(&state.model, &request.messages)?;
+        let tokens = state.formatter.prompt_tokens(&state.model, request)?;
         let prompt_len = tokens.len();
         let prompt_token_count = prompt_len as u32;
         let context_size = config.context_size as usize;
@@ -1883,6 +1883,7 @@ fn batch_token_chunk(id: &str, created: i64, model: &str, text: &str) -> ChatCom
             delta: ChatDelta {
                 role: None,
                 content: Some(text.to_owned()),
+                ..Default::default()
             },
             finish_reason: None,
         }],
@@ -2122,6 +2123,7 @@ impl BatchSlot {
                         message: ChatMessage {
                             role: "assistant".into(),
                             content: req.generated_text,
+                            ..Default::default()
                         },
                         finish_reason: reason.as_str().to_owned(),
                     }],
@@ -2150,6 +2152,7 @@ impl BatchSlot {
                             delta: ChatDelta {
                                 role: None,
                                 content: None,
+                                ..Default::default()
                             },
                             finish_reason: Some(reason.as_str().to_owned()),
                         }],
@@ -2216,7 +2219,7 @@ fn admit_batch_command(
         }
     };
 
-    let tokens = match formatter.prompt_tokens(model, &request.messages) {
+    let tokens = match formatter.prompt_tokens(model, &request) {
         Ok(t) => t,
         Err(e) => {
             fail_early(e, unary_ack, stream_pair);
@@ -2253,6 +2256,7 @@ fn admit_batch_command(
                     message: ChatMessage {
                         role: "assistant".into(),
                         content: String::new(),
+                        ..Default::default()
                     },
                     finish_reason: FinishReason::Length.as_str().to_owned(),
                 }],
@@ -2273,6 +2277,7 @@ fn admit_batch_command(
                     delta: ChatDelta {
                         role: None,
                         content: None,
+                        ..Default::default()
                     },
                     finish_reason: Some(FinishReason::Length.as_str().to_owned()),
                 }],
@@ -2374,6 +2379,7 @@ fn admit_batch_command(
                 delta: ChatDelta {
                     role: Some("assistant".into()),
                     content: None,
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
@@ -2596,6 +2602,7 @@ mod scripted_adapter_tests {
             messages: vec![ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,

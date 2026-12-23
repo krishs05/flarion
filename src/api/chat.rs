@@ -554,7 +554,10 @@ impl FastSseChunkEncoder {
             return serde_json::to_string(chunk);
         }
         let choice = &chunk.choices[0];
-        if choice.delta.role.is_some() || choice.finish_reason.is_some() {
+        if choice.delta.role.is_some()
+            || choice.delta.tool_calls.is_some()
+            || choice.finish_reason.is_some()
+        {
             return serde_json::to_string(chunk);
         }
         let Some(content) = choice.delta.content.as_deref() else {
@@ -592,7 +595,7 @@ mod admin_emission_tests {
     fn mk_request(model: &str, stream: bool) -> ChatCompletionRequest {
         ChatCompletionRequest {
             model: model.into(),
-            messages: vec![ChatMessage { role: "user".into(), content: "hi".into() }],
+            messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }],
             stream,
             temperature: 0.7,
             top_p: 0.9,
@@ -738,6 +741,7 @@ mod fast_sse_encoder_tests {
                 delta: ChatDelta {
                     role: None,
                     content: Some(content.into()),
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
@@ -782,6 +786,7 @@ mod fast_sse_encoder_tests {
                     delta: ChatDelta {
                         role: None,
                         content: Some("custom-obj".into()),
+                        ..Default::default()
                     },
                     finish_reason: None,
                 }],
@@ -808,7 +813,7 @@ mod fast_sse_encoder_tests {
                 model: "m".into(),
                 choices: vec![ChatCompletionChunkChoice {
                     index: 0,
-                    delta: ChatDelta { role: Some("assistant".into()), content: None },
+                    delta: ChatDelta { role: Some("assistant".into()), content: None, ..Default::default() },
                     finish_reason: None,
                 }],
                 usage: None,
@@ -821,7 +826,7 @@ mod fast_sse_encoder_tests {
                 model: "m".into(),
                 choices: vec![ChatCompletionChunkChoice {
                     index: 0,
-                    delta: ChatDelta { role: Some("assistant".into()), content: Some("hi".into()) },
+                    delta: ChatDelta { role: Some("assistant".into()), content: Some("hi".into()), ..Default::default() },
                     finish_reason: None,
                 }],
                 usage: None,
@@ -834,7 +839,7 @@ mod fast_sse_encoder_tests {
                 model: "m".into(),
                 choices: vec![ChatCompletionChunkChoice {
                     index: 0,
-                    delta: ChatDelta { role: None, content: None },
+                    delta: ChatDelta { role: None, content: None, ..Default::default() },
                     finish_reason: Some("stop".into()),
                 }],
                 usage: None,
@@ -848,12 +853,12 @@ mod fast_sse_encoder_tests {
                 choices: vec![
                     ChatCompletionChunkChoice {
                         index: 0,
-                        delta: ChatDelta { role: None, content: Some("a".into()) },
+                        delta: ChatDelta { role: None, content: Some("a".into()), ..Default::default() },
                         finish_reason: None,
                     },
                     ChatCompletionChunkChoice {
                         index: 1,
-                        delta: ChatDelta { role: None, content: Some("b".into()) },
+                        delta: ChatDelta { role: None, content: Some("b".into()), ..Default::default() },
                         finish_reason: None,
                     },
                 ],

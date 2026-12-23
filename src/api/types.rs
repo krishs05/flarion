@@ -23,6 +23,12 @@ pub struct ChatCompletionRequest {
     pub presence_penalty: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<StreamOptions>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Tool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy)]
@@ -35,6 +41,24 @@ impl ChatCompletionRequest {
     /// Whether the client asked for a usage chunk at the end of the stream.
     pub fn wants_stream_usage(&self) -> bool {
         self.stream_options.and_then(|o| o.include_usage) == Some(true)
+    }
+
+    /// The tools the model may call: none when `tool_choice` is "none".
+    pub fn offered_tools(&self) -> &[Tool] {
+        match self.tool_choice {
+            Some(ToolChoice::None) => &[],
+            _ => &self.tools,
+        }
+    }
+
+    /// Whether the model has to understand tools to answer: some are offered,
+    /// or the conversation already contains calls.
+    pub fn uses_tools(&self) -> bool {
+        !self.offered_tools().is_empty()
+            || self
+                .messages
+                .iter()
+                .any(|m| m.role == "tool" || !m.tool_calls.is_empty())
     }
 }
 
@@ -56,6 +80,9 @@ impl Default for ChatCompletionRequest {
             frequency_penalty: None,
             presence_penalty: None,
             stream_options: None,
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
         }
     }
 }
@@ -81,6 +108,9 @@ struct RawChatRequest {
     frequency_penalty: Option<f32>,
     presence_penalty: Option<f32>,
     stream_options: Option<StreamOptions>,
+    tools: Option<Vec<Tool>>,
+    tool_choice: Option<ToolChoice>,
+    parallel_tool_calls: Option<bool>,
     n: Option<u32>,
     logprobs: Option<bool>,
     top_logprobs: Option<u32>,
@@ -128,6 +158,17 @@ impl TryFrom<RawChatRequest> for ChatCompletionRequest {
             return Err("response_format.json_schema.schema: must be a JSON Schema object".into());
         }
 
+        let tools = raw.tools.unwrap_or_default();
+        match &raw.tool_choice {
+            Some(ToolChoice::Required) if tools.is_empty() => {
+                return Err("tool_choice: 'required' needs at least one tool".into());
+            }
+            Some(ToolChoice::Function(name)) if !tools.iter().any(|t| t.function.name == *name) => {
+                return Err(format!("tool_choice: no tool is named '{name}'"));
+            }
+            _ => {}
+        }
+
         let defaults = Self::default();
         let mut stop = match raw.stop {
             None => Vec::new(),
@@ -157,6 +198,9 @@ impl TryFrom<RawChatRequest> for ChatCompletionRequest {
             frequency_penalty: raw.frequency_penalty,
             presence_penalty: raw.presence_penalty,
             stream_options: raw.stream_options,
+            tools,
+            tool_choice: raw.tool_choice,
+            parallel_tool_calls: raw.parallel_tool_calls,
         })
     }
 }
@@ -178,17 +222,232 @@ pub struct JsonSchemaSpec {
     pub strict: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(try_from = "RawTool")]
+pub struct Tool {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: FunctionDef,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FunctionDef {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// JSON Schema of the arguments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RawTool {
+    #[serde(rename = "type")]
+    kind: String,
+    function: Option<FunctionDef>,
+}
+
+impl TryFrom<RawTool> for Tool {
+    type Error = String;
+
+    fn try_from(raw: RawTool) -> Result<Self, String> {
+        if raw.kind != "function" {
+            return Err(format!(
+                "tool type '{}' is not supported, only 'function' is",
+                raw.kind
+            ));
+        }
+        let function = raw.function.ok_or("missing field `function`")?;
+        if function.name.is_empty() {
+            return Err("function.name: must not be empty".into());
+        }
+        if function.parameters.as_ref().is_some_and(|p| !p.is_object()) {
+            return Err("function.parameters: must be a JSON Schema object".into());
+        }
+        Ok(Self {
+            kind: raw.kind,
+            function,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawToolChoice", into = "RawToolChoice")]
+pub enum ToolChoice {
+    None,
+    Auto,
+    Required,
+    /// The model must call the tool with this name.
+    Function(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged, expecting = "expected 'none', 'auto', 'required' or a named function")]
+enum RawToolChoice {
+    Mode(String),
+    Named {
+        #[serde(rename = "type")]
+        kind: String,
+        function: NamedFunction,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct NamedFunction {
+    name: String,
+}
+
+impl TryFrom<RawToolChoice> for ToolChoice {
+    type Error = String;
+
+    fn try_from(raw: RawToolChoice) -> Result<Self, String> {
+        match raw {
+            RawToolChoice::Mode(mode) => match mode.as_str() {
+                "none" => Ok(Self::None),
+                "auto" => Ok(Self::Auto),
+                "required" => Ok(Self::Required),
+                other => Err(format!(
+                    "unknown mode '{other}', expected 'none', 'auto' or 'required'"
+                )),
+            },
+            RawToolChoice::Named { kind, function } if kind == "function" => {
+                Ok(Self::Function(function.name))
+            }
+            RawToolChoice::Named { kind, .. } => Err(format!("type '{kind}' is not supported")),
+        }
+    }
+}
+
+impl From<ToolChoice> for RawToolChoice {
+    fn from(choice: ToolChoice) -> Self {
+        let mode = match choice {
+            ToolChoice::None => "none",
+            ToolChoice::Auto => "auto",
+            ToolChoice::Required => "required",
+            ToolChoice::Function(name) => {
+                return Self::Named {
+                    kind: "function".into(),
+                    function: NamedFunction { name },
+                };
+            }
+        };
+        Self::Mode(mode.into())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type", default = "function_kind")]
+    pub kind: String,
+    pub function: FunctionCall,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    /// The arguments as JSON text, exactly as the model wrote them.
+    pub arguments: String,
+}
+
+fn function_kind() -> String {
+    "function".into()
+}
+
+/// One piece of a streamed tool call. The first piece carries the id and the
+/// name; `arguments` pieces with the same `index` are concatenated.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallDelta {
+    pub index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<FunctionCallDelta>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FunctionCallDelta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<String>,
+}
+
+impl ToolCallDelta {
+    /// The first piece of a call.
+    pub fn start(index: u32, id: String, name: String, arguments: String) -> Self {
+        Self {
+            index,
+            id: Some(id),
+            kind: Some(function_kind()),
+            function: Some(FunctionCallDelta {
+                name: Some(name),
+                arguments: Some(arguments),
+            }),
+        }
+    }
+
+    pub fn arguments(index: u32, arguments: String) -> Self {
+        Self {
+            index,
+            function: Some(FunctionCallDelta {
+                name: None,
+                arguments: Some(arguments),
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone, Default)]
 #[serde(try_from = "RawChatMessage")]
 pub struct ChatMessage {
     pub role: String,
+    /// Empty when the message has no content.
     pub content: String,
+    /// Who is speaking, among several participants with the same role.
+    pub name: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    /// For role `tool`: the call this message answers.
+    pub tool_call_id: Option<String>,
+}
+
+impl Serialize for ChatMessage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("role", &self.role)?;
+        // OpenAI sends null, not "", next to tool calls.
+        if self.content.is_empty() && !self.tool_calls.is_empty() {
+            map.serialize_entry("content", &())?;
+        } else {
+            map.serialize_entry("content", &self.content)?;
+        }
+        if let Some(name) = &self.name {
+            map.serialize_entry("name", name)?;
+        }
+        if !self.tool_calls.is_empty() {
+            map.serialize_entry("tool_calls", &self.tool_calls)?;
+        }
+        if let Some(id) = &self.tool_call_id {
+            map.serialize_entry("tool_call_id", id)?;
+        }
+        map.end()
+    }
 }
 
 #[derive(Deserialize)]
 struct RawChatMessage {
     role: String,
     content: Option<MessageContent>,
+    name: Option<String>,
+    tool_calls: Option<Vec<ToolCall>>,
+    tool_call_id: Option<String>,
+    function_call: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -237,9 +496,22 @@ impl TryFrom<RawChatMessage> for ChatMessage {
             None if raw.role == "assistant" => String::new(),
             None => return Err(format!("content: required for role '{}'", raw.role)),
         };
+        if raw.function_call.is_some() {
+            return Err("function_call: deprecated, use tool_calls".into());
+        }
+        let tool_calls = raw.tool_calls.unwrap_or_default();
+        if !tool_calls.is_empty() && raw.role != "assistant" {
+            return Err(format!("tool_calls: not allowed for role '{}'", raw.role));
+        }
+        if raw.role == "tool" && raw.tool_call_id.is_none() {
+            return Err("tool_call_id: required for role 'tool'".into());
+        }
         Ok(Self {
             role: raw.role,
             content,
+            name: raw.name,
+            tool_calls,
+            tool_call_id: raw.tool_call_id,
         })
     }
 }
@@ -298,12 +570,14 @@ pub struct ChatCompletionChunkChoice {
     pub finish_reason: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct ChatDelta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallDelta>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -371,6 +645,7 @@ mod tests {
                 message: ChatMessage {
                     role: "assistant".to_string(),
                     content: "Hello!".to_string(),
+                    ..Default::default()
                 },
                 finish_reason: "stop".to_string(),
             }],
@@ -398,6 +673,7 @@ mod tests {
                 delta: ChatDelta {
                     role: None,
                     content: Some("Hi".to_string()),
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],

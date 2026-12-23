@@ -229,6 +229,7 @@ mod tests {
                 .map(|(r, c)| ChatMessage {
                     role: r.into(),
                     content: c.into(),
+                    ..Default::default()
                 })
                 .collect(),
             stream,

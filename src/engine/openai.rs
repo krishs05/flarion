@@ -6,8 +6,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::api::types::{
-    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ResponseFormat,
-    StreamOptions,
+    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
+    ResponseFormat, StreamOptions, Tool, ToolChoice,
 };
 use crate::config::ModelConfig;
 use crate::engine::backend::{InferenceBackend, ModelInfo};
@@ -19,7 +19,7 @@ const GROQ_DEFAULT_BASE_URL: &str = "https://api.groq.com/openai/v1";
 #[derive(Serialize)]
 struct OpenAIRequest<'a> {
     model: &'a str,
-    messages: Vec<OpenAIMessage<'a>>,
+    messages: &'a [ChatMessage],
     temperature: f32,
     top_p: f32,
     max_tokens: u32,
@@ -36,12 +36,12 @@ struct OpenAIRequest<'a> {
     presence_penalty: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
-}
-
-#[derive(Serialize)]
-struct OpenAIMessage<'a> {
-    role: &'a str,
-    content: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    tools: &'a [Tool],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'a ToolChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
 }
 
 pub struct OpenAICompatibleBackend {
@@ -104,16 +104,10 @@ impl OpenAICompatibleBackend {
         request: &'a ChatCompletionRequest,
         stream: bool,
     ) -> OpenAIRequest<'a> {
+        let has_tools = !request.tools.is_empty();
         OpenAIRequest {
             model: &self.upstream_model,
-            messages: request
-                .messages
-                .iter()
-                .map(|m| OpenAIMessage {
-                    role: &m.role,
-                    content: &m.content,
-                })
-                .collect(),
+            messages: &request.messages,
             temperature: request.temperature,
             top_p: request.top_p,
             max_tokens: request.max_tokens,
@@ -131,6 +125,10 @@ impl OpenAICompatibleBackend {
             stream_options: stream.then_some(StreamOptions {
                 include_usage: Some(true),
             }),
+            tools: &request.tools,
+            // OpenAI refuses these two without tools.
+            tool_choice: request.tool_choice.as_ref().filter(|_| has_tools),
+            parallel_tool_calls: request.parallel_tool_calls.filter(|_| has_tools),
         }
     }
 
@@ -479,6 +477,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
