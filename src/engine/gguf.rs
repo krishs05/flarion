@@ -322,7 +322,9 @@ impl GgufSummary {
     }
 
     pub fn layer_count(&self) -> Option<u64> {
-        self.at_layer("block_count", 0)
+        // Real models have around a hundred. The bound keeps a broken file from
+        // overflowing or looping in `footprint`.
+        self.at_layer("block_count", 0).filter(|&n| n <= 10_000)
     }
 
     /// KV-cache bytes needed for one token in layer `layer`.

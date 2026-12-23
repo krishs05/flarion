@@ -2,6 +2,7 @@ mod cpu;
 mod inference;
 mod protocol;
 mod reply_text;
+mod schema;
 mod suspend;
 mod template;
 mod tools;
@@ -45,9 +46,25 @@ pub(crate) enum LoadState {
     Unloaded,
     Loading(Arc<Notify>),
     Loaded(LoadedState),
+    /// The worker is shutting down and still holds its reservation.
+    Unloading(Arc<Notify>),
 }
 
-pub struct LlamaBackend {
+/// Handle to one local model. Loading and unloading run in tasks of their own,
+/// each with a clone: request futures are dropped when a client disconnects or
+/// a timeout fires, and must not leave a model half loaded behind.
+#[derive(Clone)]
+pub struct LlamaBackend(Arc<LocalModel>);
+
+impl std::ops::Deref for LlamaBackend {
+    type Target = LocalModel;
+
+    fn deref(&self) -> &LocalModel {
+        &self.0
+    }
+}
+
+pub struct LocalModel {
     config: ModelConfig,
     poisoned: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
@@ -111,7 +128,7 @@ impl LlamaBackend {
                 .filter(|&secs| secs > 0)
                 .map(Duration::from_secs)
         };
-        Ok(Self {
+        Ok(Self(Arc::new(LocalModel {
             config: config.clone(),
             poisoned: Arc::new(AtomicBool::new(false)),
             draining: Arc::new(AtomicBool::new(false)),
@@ -128,11 +145,13 @@ impl LlamaBackend {
             carry: CarrySlot::default(),
             gate: std::sync::Mutex::new(None),
             tool_template: OnceCell::new(),
-        })
+        })))
     }
 
     pub fn with_limits(mut self, limits: LocalLimits) -> Self {
-        self.limits = limits;
+        Arc::get_mut(&mut self.0)
+            .expect("limits are set before the backend is shared")
+            .limits = limits;
         self
     }
 
@@ -308,12 +327,12 @@ impl LlamaBackend {
                 let mut guard = self.load_state.lock().await;
                 match &*guard {
                     LoadState::Loaded(_) => return Ok(()),
-                    LoadState::Loading(n) => n.clone().notified_owned(),
+                    LoadState::Loading(n) | LoadState::Unloading(n) => n.clone().notified_owned(),
                     LoadState::Unloaded => {
                         let n = Arc::new(Notify::new());
                         *guard = LoadState::Loading(n.clone());
                         drop(guard);
-                        return self.load_as_leader(n).await.map(|_| ());
+                        return self.load_detached(n).await.map(|_| ());
                     }
                 }
             };
@@ -525,6 +544,48 @@ impl LlamaBackend {
         freed
     }
 
+    /// Bring a suspended reply back once its memory is available again.
+    /// Returns when it runs, or when nobody needs it any more.
+    async fn resume_when_possible(&self, gate: Arc<SuspendGate>) {
+        while gate.is_suspended() {
+            if self.in_flight.load(Ordering::Acquire) == 0 {
+                // The client left and no request is queued. If one arrives
+                // right now, `unload` reports busy and we go on.
+                if self.unload().await.is_ok() {
+                    return;
+                }
+                continue;
+            }
+            // Suspending the other model in turn needs its own minimum run, so
+            // two busy models alternate instead of thrashing.
+            let coordinator = self.load_coordinator.lock().await;
+            if !gate.is_suspended() || self.in_flight.load(Ordering::Acquire) == 0 {
+                continue; // The client left while we waited for the lock.
+            }
+            if self.try_reserve_with_eviction().await.is_ok() {
+                let placement = match &*self.placement.lock().await {
+                    ResolvedPlacement::Resolved(p) => p.clone(),
+                    ResolvedPlacement::Auto => unreachable!("a reservation resolves the placement"),
+                };
+                for (gpu_id, cost) in placement.per_device_cost(self.estimated_vram_mb) {
+                    crate::metrics::set_vram_reserved_on_gpu(&self.config.id, gpu_id, cost);
+                }
+                let (main_gpu, devices, split_mode) = placement.to_llama_args();
+                if !gate.resume(LoadArgs {
+                    main_gpu,
+                    devices,
+                    split_mode,
+                }) {
+                    // Shut down in the meantime.
+                    self.release_reservation().await;
+                }
+                return;
+            }
+            drop(coordinator);
+            tokio::time::sleep(VRAM_POLL_INTERVAL).await;
+        }
+    }
+
     async fn fail_loading(&self, notify: &Notify) {
         let mut guard = self.load_state.lock().await;
         *guard = LoadState::Unloaded;
@@ -563,12 +624,12 @@ impl LlamaBackend {
                             tx,
                         ));
                     }
-                    LoadState::Loading(n) => n.clone().notified_owned(),
+                    LoadState::Loading(n) | LoadState::Unloading(n) => n.clone().notified_owned(),
                     LoadState::Unloaded => {
                         let n = Arc::new(Notify::new());
                         *guard = LoadState::Loading(n.clone());
                         drop(guard);
-                        return self.load_as_leader_for_request(n).await;
+                        return self.load_detached(n).await;
                     }
                 }
             };
@@ -576,10 +637,11 @@ impl LlamaBackend {
         }
     }
 
-    /// Variant of `load_as_leader` that returns `(InFlightGuard, cmd_tx)` on
-    /// success (so the request caller observes `in_flight >= 1` continuously
-    /// from the moment the load begins until the request drops its guard).
-    async fn load_as_leader_for_request(
+    /// Load in a task of its own, so that `Loading` always ends, also when the
+    /// caller is dropped. Returns `(InFlightGuard, cmd_tx)` on success, so the
+    /// caller observes `in_flight >= 1` continuously from the moment the load
+    /// begins until it drops the guard.
+    async fn load_detached(
         &self,
         notify: Arc<Notify>,
     ) -> Result<(InFlightGuard, mpsc::Sender<WorkerCommand>), EngineError> {
@@ -588,8 +650,16 @@ impl LlamaBackend {
         self.in_flight.fetch_add(1, Ordering::Release);
         let sentinel = InFlightGuard::new(self.in_flight.clone(), self.last_used_ms.clone());
 
-        let cmd_tx = self.load_as_leader(notify).await?;
-        Ok((sentinel, cmd_tx))
+        let this = self.clone();
+        let leader = notify.clone();
+        let load = tokio::spawn(async move { this.load_as_leader(leader).await.map(|tx| (sentinel, tx)) });
+        match load.await {
+            Ok(result) => result,
+            Err(e) => {
+                self.fail_loading(&notify).await;
+                Err(EngineError::ModelLoadFailed(format!("load task failed: {e}")))
+            }
+        }
     }
 
     /// Unload the model if it is currently loaded, has no in-flight requests,
@@ -603,14 +673,16 @@ impl LlamaBackend {
         if self.config.pin || self.draining.load(Ordering::Acquire) {
             return Ok(false);
         }
-        let loaded = {
+        let (loaded, done) = {
             let mut guard = self.load_state.lock().await;
             if self.draining.load(Ordering::Acquire) || self.in_flight.load(Ordering::Acquire) > 0
             {
                 return Ok(false);
             }
             match &*guard {
-                LoadState::Unloaded | LoadState::Loading(_) => return Ok(false),
+                LoadState::Unloaded | LoadState::Loading(_) | LoadState::Unloading(_) => {
+                    return Ok(false);
+                }
                 LoadState::Loaded(_) => {
                     let last_used = self.last_used_ms.load(Ordering::Acquire);
                     let elapsed_ms = now_unix_ms().saturating_sub(last_used);
@@ -618,17 +690,42 @@ impl LlamaBackend {
                     if elapsed_ms < max_idle_ms {
                         return Ok(false);
                     }
-                    let LoadState::Loaded(l) = std::mem::replace(&mut *guard, LoadState::Unloaded)
-                    else {
-                        unreachable!()
-                    };
-                    l
+                    Self::begin_unload(&mut guard)
                 }
             }
         };
 
-        self.teardown_loaded(loaded, "idle_ttl").await;
+        self.teardown_detached(loaded, done, "idle_ttl").await;
         Ok(true)
+    }
+
+    /// Take the worker out of a `Loaded` state. New requests wait until
+    /// `teardown_detached` is done, so that two copies are never resident.
+    fn begin_unload(state: &mut LoadState) -> (LoadedState, Arc<Notify>) {
+        let done = Arc::new(Notify::new());
+        let LoadState::Loaded(loaded) =
+            std::mem::replace(state, LoadState::Unloading(done.clone()))
+        else {
+            unreachable!("only called on a loaded model")
+        };
+        (loaded, done)
+    }
+
+    async fn teardown_detached(
+        &self,
+        loaded: LoadedState,
+        done: Arc<Notify>,
+        reason: &'static str,
+    ) {
+        let this = self.clone();
+        let teardown = tokio::spawn(async move {
+            this.teardown_loaded(loaded, reason).await;
+            *this.load_state.lock().await = LoadState::Unloaded;
+            done.notify_waiters();
+        });
+        if let Err(e) = teardown.await {
+            warn!(model_id = %self.config.id, error = %e, "unload task failed");
+        }
     }
 
     /// Stop the worker thread, join it, release scheduler reservations, and
@@ -677,11 +774,23 @@ impl InferenceBackend for LlamaBackend {
 
     async fn validate(&self, request: &ChatCompletionRequest) -> Result<(), EngineError> {
         let refuse = |msg: &str| EngineError::UnsupportedRequest(msg.into());
-        inference::resolve_grammar_gbnf(request.response_format.as_ref()).map_err(|_| {
-            refuse("response_format.json_schema.schema: invalid or unsupported JSON Schema")
-        })?;
-        inference::resolve_grammar_gbnf(tools::constraint(request).as_ref())
-            .map_err(|_| refuse("tools: a parameters schema is invalid or unsupported"))?;
+        for (format, message) in [
+            (
+                request.response_format.clone(),
+                "response_format.json_schema.schema: invalid or unsupported JSON Schema",
+            ),
+            (
+                tools::constraint(request),
+                "tools: a parameters schema is invalid or unsupported",
+            ),
+        ] {
+            let Some(format) = format else { continue };
+            // Large schemas take a while to convert.
+            tokio::task::spawn_blocking(move || inference::resolve_grammar_gbnf(Some(&format)))
+                .await
+                .map_err(|e| EngineError::InferenceFailed(e.to_string()))?
+                .map_err(|_| refuse(message))?;
+        }
         if request.uses_tools()
             && let Ok(template) = self.tool_template().await
         {
@@ -792,45 +901,9 @@ impl InferenceBackend for LlamaBackend {
             return Err(EngineError::BackendBusy);
         }
         self.release_reservation().await;
+        let this = self.clone();
+        tokio::spawn(async move { this.resume_when_possible(gate).await });
         Ok(())
-    }
-
-    async fn resume(&self) {
-        let Some(gate) = self.gate() else { return };
-        while gate.is_suspended() {
-            if self.in_flight.load(Ordering::Acquire) == 0 {
-                // The client left and no request is queued. If one arrives
-                // right now, `unload` reports busy and we go on.
-                if self.unload().await.is_ok() {
-                    return;
-                }
-                continue;
-            }
-            // Suspending the other model in turn needs its own minimum run, so
-            // two busy models alternate instead of thrashing.
-            let coordinator = self.load_coordinator.lock().await;
-            if self.try_reserve_with_eviction().await.is_ok() {
-                let placement = match &*self.placement.lock().await {
-                    ResolvedPlacement::Resolved(p) => p.clone(),
-                    ResolvedPlacement::Auto => unreachable!("a reservation resolves the placement"),
-                };
-                for (gpu_id, cost) in placement.per_device_cost(self.estimated_vram_mb) {
-                    crate::metrics::set_vram_reserved_on_gpu(&self.config.id, gpu_id, cost);
-                }
-                let (main_gpu, devices, split_mode) = placement.to_llama_args();
-                if !gate.resume(LoadArgs {
-                    main_gpu,
-                    devices,
-                    split_mode,
-                }) {
-                    // Shut down in the meantime.
-                    self.release_reservation().await;
-                }
-                return;
-            }
-            drop(coordinator);
-            tokio::time::sleep(VRAM_POLL_INTERVAL).await;
-        }
     }
 
     async fn unload_if_idle(&self, max_idle: Duration) -> Result<bool, EngineError> {
@@ -838,26 +911,26 @@ impl InferenceBackend for LlamaBackend {
     }
 
     async fn unload(&self) -> Result<(), EngineError> {
-        let loaded = {
+        let (loaded, done) = {
             let mut guard = self.load_state.lock().await;
             if self.in_flight.load(Ordering::Acquire) > 0 {
                 return Err(EngineError::BackendBusy);
             }
 
             match &*guard {
-                LoadState::Loaded(_) => {
-                    let LoadState::Loaded(l) = std::mem::replace(&mut *guard, LoadState::Unloaded)
-                    else {
-                        unreachable!()
-                    };
-                    l
-                }
+                LoadState::Loaded(_) => Self::begin_unload(&mut guard),
                 LoadState::Unloaded => return Ok(()),
                 LoadState::Loading(_) => return Err(EngineError::BackendBusy),
+                LoadState::Unloading(n) => {
+                    let done = n.clone().notified_owned();
+                    drop(guard);
+                    done.await;
+                    return Ok(());
+                }
             }
         };
 
-        self.teardown_loaded(loaded, "unload").await;
+        self.teardown_detached(loaded, done, "unload").await;
         Ok(())
     }
 
@@ -1903,5 +1976,37 @@ mod tests {
         assert!(!unloaded);
         let guard = backend.load_state.lock().await;
         assert!(matches!(&*guard, LoadState::Loaded(_)));
+    }
+
+    #[tokio::test]
+    async fn a_load_ends_when_its_caller_is_dropped() {
+        // Another model holds the memory, so the load waits.
+        let scheduler = crate::engine::scheduling::Scheduler::new(vec![1000]);
+        scheduler
+            .try_reserve_split(
+                &[(0, 800)],
+                crate::engine::scheduling::ReservationContext {
+                    model_id: "other",
+                    pinned: true,
+                    last_used_ms: Arc::new(AtomicU64::new(0)),
+                    in_flight: Arc::new(AtomicU32::new(1)),
+                },
+            )
+            .unwrap();
+        let backend = LlamaBackend::new(&test_config(), scheduler, 600, Arc::new(Mutex::new(())))
+            .unwrap()
+            .with_limits(LocalLimits {
+                vram_wait: Duration::from_millis(300),
+                ..LocalLimits::default()
+            });
+
+        let caller = tokio::time::timeout(Duration::from_millis(50), backend.load()).await;
+        assert!(caller.is_err(), "still waiting for memory");
+        assert!(matches!(&*backend.load_state.lock().await, LoadState::Loading(_)));
+
+        // Used to hang for good, as the state stayed `Loading`.
+        let next = tokio::time::timeout(Duration::from_secs(10), backend.load()).await;
+        assert!(matches!(next, Ok(Err(EngineError::ModelUnavailable(_)))));
+        assert_eq!(backend.in_flight.load(Ordering::Acquire), 0);
     }
 }

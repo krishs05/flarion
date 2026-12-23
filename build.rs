@@ -25,9 +25,16 @@ fn main() {
     copy_libraries(&modules, bin_dir);
     // The bindings place only `libllama.so -> libllama.so.0` here, without the
     // `.so.0` files the executable is linked against.
-    if let Some(lib) = modules.ancestors().map(|d| d.join("lib")).find(|d| d.is_dir()) {
-        copy_libraries(&lib, bin_dir);
+    // CMake installs to `lib64` on some distributions.
+    let install_dir = modules.parent().expect("the backends dir has a parent");
+    let mut found = false;
+    for lib in ["lib", "lib64"].map(|d| install_dir.join(d)) {
+        if lib.is_dir() {
+            copy_libraries(&lib, bin_dir);
+            found = true;
+        }
     }
+    assert!(found, "no lib or lib64 in {}", install_dir.display());
 }
 
 /// Copy modules and the libraries' run-time names (`libllama.so.0`).

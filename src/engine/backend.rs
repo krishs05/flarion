@@ -100,15 +100,12 @@ pub trait InferenceBackend: Send + Sync {
         false
     }
 
-    /// Pause the running reply and free the model's memory. After `Ok`, the
-    /// caller must have `resume` run, which brings the reply back.
+    /// Pause the running reply and free the model's memory. The reply comes
+    /// back by itself once there is room again. The caller must not be dropped
+    /// while this runs.
     async fn suspend(&self) -> Result<(), EngineError> {
         Err(EngineError::BackendBusy)
     }
-
-    /// Wait until the memory for a suspended model is available again, then
-    /// let it continue. Returns once it does, or nobody needs it any more.
-    async fn resume(&self) {}
 }
 
 /// Eviction orchestrator handed to each local backend after registry

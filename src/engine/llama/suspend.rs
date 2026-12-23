@@ -8,7 +8,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use llama_cpp_2::model::params::LlamaSplitMode;
@@ -47,6 +47,8 @@ impl Default for LocalLimits {
 pub struct StateBudget {
     max: u64,
     used: AtomicU64,
+    /// Conversations of models that are not loaded, longest unloaded first.
+    parked: Mutex<Vec<Weak<Mutex<Option<Carried>>>>>,
 }
 
 impl StateBudget {
@@ -54,7 +56,36 @@ impl StateBudget {
         Arc::new(Self {
             max: max_mb.saturating_mul(1024 * 1024),
             used: AtomicU64::new(0),
+            parked: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Leave `carried` in `slot` for the next load. Until then `reclaim` may
+    /// drop parts of it.
+    pub(super) fn park(&self, slot: &CarrySlot, carried: Carried) {
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(carried);
+        let mut parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
+        let this = Arc::downgrade(slot);
+        parked.retain(|other| other.strong_count() > 0 && !other.ptr_eq(&this));
+        parked.push(this);
+    }
+
+    /// Drop the oldest conversation of a model that is not loaded, so that
+    /// models nobody uses any more cannot fill the budget. `false` if there
+    /// is none.
+    pub(super) fn reclaim(&self) -> bool {
+        let mut parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some(slot) = parked.first() {
+            if let Some(slot) = slot.upgrade()
+                && let Some(carried) = &mut *slot.lock().unwrap_or_else(PoisonError::into_inner)
+                && !carried.seqs.is_empty()
+            {
+                carried.seqs.remove(0);
+                return true;
+            }
+            parked.remove(0);
+        }
+        false
     }
 
     pub(super) fn reserve(self: &Arc<Self>, bytes: usize) -> Option<StatePermit> {
@@ -139,6 +170,8 @@ enum Phase {
     Running,
     /// Another model asked for the memory.
     Requested,
+    /// The worker is saving its state. There is no way back for the scheduler.
+    Suspending,
     /// Weights and context are gone. The worker waits for `Resume`.
     Suspended,
     /// Memory is reserved again.
@@ -200,13 +233,38 @@ impl SuspendGate {
     /// The reply ended, or cannot be suspended after all. Memory that was
     /// already handed over stays handed over.
     pub(super) fn leave_reply(&self) {
-        if !self.is_suspended() {
-            self.set(Phase::Idle);
+        let mut guard = self.lock();
+        if matches!(
+            *guard,
+            Phase::Suspended | Phase::Resume(_) | Phase::Closed
+        ) {
+            return;
         }
+        *guard = Phase::Idle;
+        self.requested.store(false, Ordering::Release);
+        drop(guard);
+        self.scheduler.notify_waiters();
     }
 
-    pub(super) fn suspend_requested(&self) -> bool {
-        self.requested.load(Ordering::Acquire)
+    /// Whether to suspend now. After `true` the scheduler waits until the
+    /// worker calls `confirm_suspended` or `leave_reply`.
+    pub(super) fn begin_suspend(&self) -> bool {
+        if !self.requested.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut guard = self.lock();
+        if !matches!(*guard, Phase::Requested) {
+            return false; // withdrawn just now
+        }
+        *guard = Phase::Suspending;
+        self.requested.store(false, Ordering::Release);
+        true
+    }
+
+    /// The worker gave its memory away and must take it from `wait_for_resume`
+    /// before it loads again.
+    pub(super) fn is_handed_over(&self) -> bool {
+        matches!(*self.lock(), Phase::Suspended | Phase::Resume(_))
     }
 
     pub(super) fn confirm_suspended(&self) {
@@ -272,7 +330,8 @@ impl SuspendGate {
     }
 
     /// Ask the worker to give up its memory. `false` means it did not: the
-    /// reply ended first, the state did not fit in RAM, or it took too long.
+    /// reply ended first, the state did not fit in RAM, or the worker did not
+    /// react within `timeout`. Once it has begun, this waits for the outcome.
     pub(super) async fn request_suspend(&self, timeout: Duration) -> bool {
         {
             let mut guard = self.lock();
@@ -290,21 +349,25 @@ impl SuspendGate {
             changed.as_mut().enable();
             match *self.lock() {
                 Phase::Suspended => return true,
-                Phase::Requested => {}
+                Phase::Requested | Phase::Suspending => {}
                 _ => return false,
             }
-            if tokio::time::timeout_at(deadline, changed).await.is_err() {
-                // Withdraw, unless the worker got there just now.
-                let mut guard = self.lock();
-                match *guard {
-                    Phase::Suspended => return true,
-                    Phase::Requested => {
+            if tokio::time::timeout_at(deadline, changed.as_mut())
+                .await
+                .is_err()
+            {
+                {
+                    let mut guard = self.lock();
+                    if matches!(*guard, Phase::Requested) {
                         *guard = Phase::Running;
                         self.requested.store(false, Ordering::Release);
+                        return false;
                     }
-                    _ => {}
                 }
-                return false;
+                // The worker has begun or is done, so the outcome follows.
+                if matches!(*self.lock(), Phase::Suspending) {
+                    changed.await;
+                }
             }
         }
     }
@@ -359,7 +422,7 @@ mod tests {
         let worker = {
             let gate = gate.clone();
             std::thread::spawn(move || {
-                while !gate.suspend_requested() {
+                while !gate.begin_suspend() {
                     std::thread::yield_now();
                 }
                 gate.confirm_suspended();
@@ -375,7 +438,7 @@ mod tests {
         assert!(gate.resume(args()));
         assert_eq!(worker.join().unwrap(), 1);
         assert!(!gate.resume(args()), "nobody waits any more");
-        assert!(!gate.suspend_requested());
+        assert!(!gate.begin_suspend());
     }
 
     #[tokio::test]
@@ -386,14 +449,14 @@ mod tests {
         gate.enter_reply();
         let g = gate.clone();
         let worker = std::thread::spawn(move || {
-            while !g.suspend_requested() {
+            while !g.begin_suspend() {
                 std::thread::yield_now();
             }
             g.leave_reply();
         });
         assert!(!gate.request_suspend(LONG).await);
         worker.join().unwrap();
-        assert!(!gate.suspend_requested());
+        assert!(!gate.begin_suspend());
     }
 
     #[tokio::test]
@@ -401,7 +464,7 @@ mod tests {
         let gate = SuspendGate::new();
         gate.enter_reply();
         assert!(!gate.request_suspend(Duration::from_millis(10)).await);
-        assert!(!gate.suspend_requested());
+        assert!(!gate.begin_suspend());
         assert!(gate.can_suspend(Duration::ZERO));
     }
 
@@ -419,5 +482,64 @@ mod tests {
         assert!(matches!(gate.wait_for_resume(&mut || false), Wake::Closed));
         gate.enter_reply();
         assert!(!gate.can_suspend(Duration::ZERO), "closed is final");
+    }
+
+    #[tokio::test]
+    async fn a_begun_suspend_is_not_withdrawn() {
+        let gate = SuspendGate::new();
+        gate.enter_reply();
+        let g = gate.clone();
+        let worker = std::thread::spawn(move || {
+            while !g.begin_suspend() {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            g.confirm_suspended();
+        });
+        assert!(gate.request_suspend(Duration::from_millis(50)).await);
+        worker.join().unwrap();
+        assert!(gate.is_suspended());
+    }
+
+    #[test]
+    fn memory_returned_after_the_client_left_is_kept_for_the_next_request() {
+        let gate = SuspendGate::new();
+        gate.confirm_suspended();
+        assert!(gate.resume(args()));
+        gate.leave_reply();
+        assert!(gate.is_handed_over());
+        assert!(matches!(
+            gate.wait_for_resume(&mut || false),
+            Wake::Resume(LoadArgs { main_gpu: 1, .. })
+        ));
+        assert!(!gate.is_handed_over());
+    }
+
+    #[test]
+    fn reclaims_conversations_of_unloaded_models_oldest_first() {
+        let budget = StateBudget::new(1);
+        let quarter = 256 * 1024;
+        let carried = |n: usize| Carried {
+            file: None,
+            seqs: (0..n)
+                .map(|_| SavedSeq {
+                    tokens: Vec::new(),
+                    data: Vec::new(),
+                    _permit: Some(budget.reserve(quarter).unwrap()),
+                })
+                .collect(),
+            ngram_pool: NgramPool::new(0),
+        };
+        let left = |slot: &CarrySlot| slot.lock().unwrap().as_ref().map_or(0, |c| c.seqs.len());
+        let (a, b) = (CarrySlot::default(), CarrySlot::default());
+        budget.park(&a, carried(2));
+        budget.park(&b, carried(2));
+        assert!(budget.reserve(quarter).is_none());
+
+        assert!(budget.reclaim());
+        assert_eq!((left(&a), left(&b)), (1, 2));
+        assert!(budget.reserve(quarter).is_some());
+        assert!(budget.reclaim() && budget.reclaim() && budget.reclaim());
+        assert!(!budget.reclaim());
     }
 }

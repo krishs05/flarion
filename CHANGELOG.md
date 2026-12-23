@@ -27,6 +27,10 @@ All notable changes to Flarion. Format loosely follows [Keep a Changelog](https:
 - Stop sequences are found inside a token, and a partial one is no longer streamed.
 - Closing the connection stops prompt reading and non-streaming generation. The model counts as busy until the work has really ended.
 - A full KV cache in batching mode drops all idle conversations before it fails a request.
+- A client that disconnects while its model loads no longer leaves that model stuck in loading until a restart.
+- A model that is unloading keeps its VRAM reservation until the memory is free, so a new request cannot load a second copy next to it.
+- JSON schemas with self-referencing or very deep `$ref` chains get a `400`. They could crash the server.
+- Speculative decoding is off for recurrent and hybrid models, which cannot undo rejected drafts.
 - Cloud streams that break off or report an error no longer end in a clean `[DONE]`.
 - Streamed requests are recorded with their real token counts instead of 0.
 

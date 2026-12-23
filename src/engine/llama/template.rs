@@ -20,6 +20,7 @@ use crate::error::EngineError;
 /// Templates ship inside model files, so they are untrusted: bound the work a
 /// single render may do (fuel also bounds the memory it can allocate).
 const TEMPLATE_FUEL: u64 = 20_000_000;
+const MAX_INDENT_BYTES: usize = 16 * 1024 * 1024;
 const TEMPLATE_NAME: &str = "chat";
 
 /// JSON in the layout of Python's `json.dumps`, which templates were written
@@ -71,6 +72,52 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, minijinja::Error> {
     ))
 }
 
+/// Jinja's `indent`. The built-in one allocates `width` bytes unchecked, and
+/// a failed allocation aborts the process.
+fn indent(
+    text: String,
+    width: Option<usize>,
+    first: Option<bool>,
+    blank: Option<bool>,
+    kwargs: Kwargs,
+) -> Result<String, minijinja::Error> {
+    let width = match width {
+        Some(width) => width,
+        None => kwargs.get::<Option<usize>>("width")?.unwrap_or(4),
+    };
+    let first = match first {
+        Some(first) => first,
+        None => kwargs.get::<Option<bool>>("first")?.unwrap_or(false),
+    };
+    let blank = match blank {
+        Some(blank) => blank,
+        None => kwargs.get::<Option<bool>>("blank")?.unwrap_or(false),
+    };
+    kwargs.assert_all_used()?;
+
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    let lines = text.split('\n').count();
+    if width.saturating_mul(lines) > MAX_INDENT_BYTES {
+        return Err(minijinja::Error::new(
+            ErrorKind::InvalidOperation,
+            "indent is too large",
+        ));
+    }
+    let pad = " ".repeat(width);
+    let mut out = String::with_capacity(text.len() + width * lines);
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if (i > 0 || first) && (blank || !line.is_empty()) {
+            out.push_str(&pad);
+        }
+        out.push_str(line);
+    }
+    Ok(out)
+}
+
 fn raise_exception(msg: String) -> Result<Value, minijinja::Error> {
     Err(minijinja::Error::new(ErrorKind::InvalidOperation, msg))
 }
@@ -99,6 +146,7 @@ impl JinjaTemplate {
         env.set_fuel(Some(TEMPLATE_FUEL));
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_filter("tojson", tojson);
+        env.add_filter("indent", indent);
         env.add_function("raise_exception", raise_exception);
         env.add_function("strftime_now", strftime_now);
         env.add_template_owned(TEMPLATE_NAME, source)?;
@@ -521,5 +569,19 @@ mod tests {
             format_gemma_turns(&m),
             "<start_of_turn>user\ns<end_of_turn>\n<start_of_turn>model\na<end_of_turn>\n<start_of_turn>model\n"
         );
+    }
+
+    #[test]
+    fn indent_matches_jinja_and_is_bounded() {
+        let render = |source: &str| {
+            let t = JinjaTemplate::compile(source.into(), String::new(), String::new()).unwrap();
+            t.env.get_template(TEMPLATE_NAME).unwrap().render(())
+        };
+        assert_eq!(render(r#"{{ "a\n\nb\n"|indent(2) }}"#).unwrap(), "a\n\n  b");
+        assert_eq!(
+            render(r#"{{ "a\n\nb"|indent(width=1, first=true, blank=true) }}"#).unwrap(),
+            " a\n \n b"
+        );
+        assert!(render(r#"{{ "x"|indent(99999999999999) }}"#).is_err());
     }
 }

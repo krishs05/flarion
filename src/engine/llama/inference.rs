@@ -288,6 +288,16 @@ impl SpecBackoff {
     }
 }
 
+/// `None` for models that cannot take back a rejected draft: recurrent state
+/// has no per-token history, and without `swa_full` a sliding window has
+/// already dropped the tokens a shorter sequence needs.
+fn speculator_for(config: &ModelConfig, model: &LlamaModel) -> Option<Speculator> {
+    if model.is_recurrent() || model.is_hybrid() || config.swa_full == Some(false) {
+        return None;
+    }
+    Speculator::for_model(config)
+}
+
 /// Per-request prompt-lookup speculation.
 ///
 /// Lossless for every sampler, not only greedy: a drafted token is kept only
@@ -636,6 +646,8 @@ pub(super) fn prefill_chunk_cap(remaining_budget: usize, has_active_decode: bool
     }
 }
 
+const SCHEMA_STACK_BYTES: usize = 32 * 1024 * 1024;
+
 pub(super) fn resolve_grammar_gbnf(
     response_format: Option<&ResponseFormat>,
 ) -> Result<Option<String>, EngineError> {
@@ -651,11 +663,23 @@ pub(super) fn resolve_grammar_gbnf(
             let schema_json = serde_json::to_string(&json_schema.schema).map_err(|e| {
                 EngineError::InferenceFailed(format!("failed to serialize json_schema: {e}"))
             })?;
-            let gbnf = llama_cpp_2::json_schema_to_grammar(&schema_json).map_err(|e| {
+            let failed = |e: String| {
                 EngineError::InferenceFailed(format!(
                     "failed to compile json_schema '{}' grammar: {e}",
                     json_schema.name
                 ))
+            };
+            super::schema::check(&json_schema.schema).map_err(|e| failed(e.into()))?;
+            // The converter recurses as deep as `check` allows, which does not
+            // fit the default stack.
+            let gbnf = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(SCHEMA_STACK_BYTES)
+                    .spawn_scoped(scope, || llama_cpp_2::json_schema_to_grammar(&schema_json))
+                    .map_err(|e| failed(e.to_string()))?
+                    .join()
+                    .map_err(|_| failed("converter panicked".into()))?
+                    .map_err(|e| failed(e.to_string()))
             })?;
             Ok(Some(gbnf))
         }
@@ -1012,7 +1036,7 @@ impl LlamaState {
         let permit = loop {
             match limits.saved_state.reserve(size) {
                 Some(permit) => break permit,
-                None if make_room() => {}
+                None if limits.saved_state.reclaim() || make_room() => {}
                 None => {
                     crate::metrics::record_saved_state_skipped();
                     debug!(
@@ -1111,7 +1135,7 @@ impl LlamaAdapter {
             seqs: state.prefix_cache.drain().collect(),
             ngram_pool: std::mem::replace(&mut state.ngram_pool, NgramPool::new(0)),
         };
-        *self.carry.lock().unwrap_or_else(PoisonError::into_inner) = Some(carried);
+        self.limits.saved_state.park(&self.carry, carried);
     }
 
     /// A suspended worker whose client left still has no model. Wait for the
@@ -1124,7 +1148,7 @@ impl LlamaAdapter {
         if self.state.is_some() {
             return Ok(true);
         }
-        let args = if self.gate.is_suspended() {
+        let args = if self.gate.is_handed_over() {
             match self.gate.wait_for_resume(client_gone) {
                 Wake::Resume(args) => args,
                 Wake::ClientGone => return Ok(false),
@@ -1481,7 +1505,7 @@ impl ModelAdapter for LlamaAdapter {
             max_tokens: request.max_tokens as usize,
             stops: &request.stop,
             sampler: build_sampler(&state.model, request, config.seed)?,
-            spec: Speculator::for_model(config),
+            spec: speculator_for(config, &state.model),
             decoder: encoding_rs::UTF_8.new_decoder(),
             text: ReplyText::default(),
             completion_tokens: 0,
@@ -1620,12 +1644,12 @@ impl ModelAdapter for LlamaAdapter {
                             })
                             .collect();
                         seqs.reverse();
-                        *self.carry.lock().unwrap_or_else(PoisonError::into_inner) =
-                            Some(Carried {
-                                file: self.file,
-                                seqs,
-                                ngram_pool: std::mem::replace(ngram_pool, NgramPool::new(0)),
-                            });
+                        let carried = Carried {
+                            file: self.file,
+                            seqs,
+                            ngram_pool: std::mem::replace(ngram_pool, NgramPool::new(0)),
+                        };
+                        self.limits.saved_state.park(&self.carry, carried);
                     }
                     if let Some(ack) = shutdown_ack.take() {
                         let _ = ack.send(());
@@ -1952,9 +1976,12 @@ impl ModelAdapter for LlamaAdapter {
                     ) {
                         let _ = ctx.clear_kv_cache_seq(Some(slot.seq_id as u32), None, None);
                         slot.tokens.clear();
-                        slot.fail(EngineError::InferenceFailed(
-                            "this model cannot roll back rejected speculative tokens; set speculative_ngram = false".into(),
-                        ));
+                        // A finished reply only has chunks left to deliver.
+                        if matches!(slot.phase, SlotPhase::Decode { .. }) {
+                            slot.fail(EngineError::InferenceFailed(
+                                "this model cannot roll back rejected speculative tokens; set speculative_ngram = false".into(),
+                            ));
+                        }
                     }
                 }
 
@@ -1963,6 +1990,9 @@ impl ModelAdapter for LlamaAdapter {
                         if let Some(spec) = &mut req.spec {
                             spec.draft = drafted;
                             spec.record(accepted);
+                            // A slot may sit out the next steps while its client
+                            // reads. Only drafts in the batch may be left here.
+                            spec.draft.clear();
                         }
                     }
                     // Just finished: let later requests draft from this one.
@@ -2049,6 +2079,8 @@ enum SlotPhase {
     Finishing {
         chunks: tokio::sync::mpsc::Sender<ChatCompletionChunk>,
         done: tokio::sync::oneshot::Sender<Result<(), EngineError>>,
+        /// Chunks are still to be delivered, so the model stays busy.
+        _guard: Option<InFlightGuard>,
     },
 }
 
@@ -2272,7 +2304,11 @@ impl BatchSlot {
                         }],
                         usage: Some(Usage::new(req.prompt_tokens, req.completion_tokens)),
                     });
-                    self.phase = SlotPhase::Finishing { chunks, done };
+                    self.phase = SlotPhase::Finishing {
+                        chunks,
+                        done,
+                        _guard: req._guard,
+                    };
                     self.drain_outbox();
                 } else {
                     self.outbox.clear();
@@ -2531,7 +2567,7 @@ fn admit_batch_command(
             decoder: encoding_rs::UTF_8.new_decoder(),
             text: ReplyText::default(),
             completion_tokens: 0,
-            spec: Speculator::for_model(config),
+            spec: speculator_for(config, model),
             admitted_tick: tick,
             responder,
             _guard: guard,
@@ -2720,7 +2756,7 @@ impl LlamaAdapter {
         on_event: &mut dyn FnMut(GenerationEvent<'_>) -> ControlFlow<()>,
     ) -> Result<(), EngineError> {
         while reply.finish.is_none() {
-            if self.gate.suspend_requested() {
+            if self.gate.begin_suspend() {
                 let mut client_gone = || on_event(GenerationEvent::Waiting).is_break();
                 if !self.suspend_reply(config, &mut client_gone)? {
                     reply.finish = Some(Finish::Canceled);
@@ -3114,6 +3150,36 @@ mod perf_helper_tests {
         assert_eq!(rope_scaling_to_llama(RopeScalingMode::None), RopeScalingType::None);
         assert_eq!(rope_scaling_to_llama(RopeScalingMode::Linear), RopeScalingType::Linear);
         assert_eq!(rope_scaling_to_llama(RopeScalingMode::Yarn), RopeScalingType::Yarn);
+    }
+
+    #[test]
+    fn hostile_schemas_are_refused_and_deep_ones_fit_the_stack() {
+        let convert = |schema: serde_json::Value| {
+            resolve_grammar_gbnf(Some(&ResponseFormat::JsonSchema {
+                json_schema: serde_json::from_value(
+                    serde_json::json!({"name": "s", "schema": schema}),
+                )
+                .unwrap(),
+            }))
+        };
+        // Overflowed the stack inside llama.cpp, which no `catch` survives.
+        assert!(convert(serde_json::json!({
+            "allOf": [{"$ref": "#/$defs/a"}],
+            "$defs": {"a": {"$ref": "#/$defs/a"}},
+        }))
+        .is_err());
+
+        // Close to the limit: 380 nested definitions.
+        let mut defs = serde_json::Map::new();
+        for i in 0..380 {
+            defs.insert(
+                format!("d{i}"),
+                serde_json::json!({"type": "object", "properties":
+                    {"x": {"$ref": format!("#/$defs/d{}", i + 1)}}}),
+            );
+        }
+        defs.insert("d380".into(), serde_json::json!({"type": "string"}));
+        assert!(convert(serde_json::json!({"$ref": "#/$defs/d0", "$defs": defs})).is_ok());
     }
 
     #[test]

@@ -98,9 +98,7 @@ impl crate::engine::backend::Evictor for BackendRegistry {
         let backend = self.get(model_id).ok_or_else(|| {
             crate::error::EngineError::ModelNotFound(model_id.to_string())
         })?;
-        backend.suspend().await?;
-        tokio::spawn(async move { backend.resume().await });
-        Ok(())
+        backend.suspend().await
     }
 }
 
