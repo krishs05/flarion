@@ -195,8 +195,8 @@ struct AnthropicMessageDelta {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct AnthropicUsageDelta {
+    /// Cumulative over the whole message.
     output_tokens: u32,
 }
 
@@ -392,13 +392,21 @@ impl InferenceBackend for AnthropicBackend {
         let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
         let created = chrono::Utc::now().timestamp();
         let mut events = response.bytes_stream().eventsource();
+        let mut input_tokens = 0;
+        let mut finished = false;
 
         while let Some(event) = events.next().await {
             let event = match event {
                 Ok(e) => e,
-                Err(e) => {
-                    tracing::warn!(error = %e, "anthropic SSE stream error");
+                // The reply is complete, only `message_stop` is missing.
+                Err(e) if finished => {
+                    tracing::warn!(error = %e, "anthropic SSE stream error after the stop reason");
                     break;
+                }
+                Err(e) => {
+                    return Err(EngineError::Network(format!(
+                        "upstream anthropic stream failed: {e}"
+                    )));
                 }
             };
 
@@ -417,7 +425,8 @@ impl InferenceBackend for AnthropicBackend {
             };
 
             match parsed {
-                AnthropicStreamEvent::MessageStart { .. } => {
+                AnthropicStreamEvent::MessageStart { message } => {
+                    input_tokens = message["usage"]["input_tokens"].as_u64().unwrap_or(0) as u32;
                     let chunk = ChatCompletionChunk {
                         id: request_id.clone(),
                         object: "chat.completion.chunk".to_string(),
@@ -431,9 +440,10 @@ impl InferenceBackend for AnthropicBackend {
                             },
                             finish_reason: None,
                         }],
+                        usage: None,
                     };
                     if tx.send(chunk).await.is_err() {
-                        break;
+                        return Ok(());
                     }
                 }
                 AnthropicStreamEvent::ContentBlockDelta { delta, .. } => {
@@ -453,13 +463,15 @@ impl InferenceBackend for AnthropicBackend {
                             },
                             finish_reason: None,
                         }],
+                        usage: None,
                     };
                     if tx.send(chunk).await.is_err() {
-                        break;
+                        return Ok(());
                     }
                 }
-                AnthropicStreamEvent::MessageDelta { delta, .. } => {
+                AnthropicStreamEvent::MessageDelta { delta, usage } => {
                     if let Some(reason) = delta.stop_reason {
+                        finished = true;
                         let chunk = ChatCompletionChunk {
                             id: request_id.clone(),
                             object: "chat.completion.chunk".to_string(),
@@ -473,15 +485,18 @@ impl InferenceBackend for AnthropicBackend {
                                 },
                                 finish_reason: Some(map_stop_reason(Some(&reason))),
                             }],
+                            usage: Some(Usage::new(input_tokens, usage.output_tokens)),
                         };
                         if tx.send(chunk).await.is_err() {
-                            break;
+                            return Ok(());
                         }
                     }
                 }
                 AnthropicStreamEvent::Error { error } => {
                     tracing::warn!(error = %error, "anthropic stream error event");
-                    break;
+                    return Err(EngineError::InferenceFailed(
+                        "upstream anthropic reported an error mid-stream".into(),
+                    ));
                 }
                 AnthropicStreamEvent::ContentBlockStart { .. }
                 | AnthropicStreamEvent::ContentBlockStop { .. }
@@ -490,7 +505,13 @@ impl InferenceBackend for AnthropicBackend {
             }
         }
 
-        Ok(())
+        if finished {
+            Ok(())
+        } else {
+            Err(EngineError::Network(
+                "upstream anthropic stream ended without a stop reason".into(),
+            ))
+        }
     }
 
     fn model_info(&self) -> ModelInfo {

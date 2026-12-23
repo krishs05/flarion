@@ -1886,6 +1886,7 @@ fn batch_token_chunk(id: &str, created: i64, model: &str, text: &str) -> ChatCom
             },
             finish_reason: None,
         }],
+        usage: None,
     }
 }
 
@@ -2152,6 +2153,7 @@ impl BatchSlot {
                             },
                             finish_reason: Some(reason.as_str().to_owned()),
                         }],
+                        usage: Some(Usage::new(req.prompt_tokens, req.completion_tokens)),
                     });
                     self.phase = SlotPhase::Finishing { chunks, done };
                     self.drain_outbox();
@@ -2274,6 +2276,7 @@ fn admit_batch_command(
                     },
                     finish_reason: Some(FinishReason::Length.as_str().to_owned()),
                 }],
+                usage: Some(Usage::new(prompt_len as u32, 0)),
             });
             let _ = done.send(Ok(()));
         }
@@ -2374,6 +2377,7 @@ fn admit_batch_command(
                 },
                 finish_reason: None,
             }],
+            usage: None,
         });
         SlotResponder::Stream {
             id,

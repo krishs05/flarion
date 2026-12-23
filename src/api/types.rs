@@ -21,6 +21,21 @@ pub struct ChatCompletionRequest {
     pub frequency_penalty: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub presence_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_options: Option<StreamOptions>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
+pub struct StreamOptions {
+    #[serde(default)]
+    pub include_usage: Option<bool>,
+}
+
+impl ChatCompletionRequest {
+    /// Whether the client asked for a usage chunk at the end of the stream.
+    pub fn wants_stream_usage(&self) -> bool {
+        self.stream_options.and_then(|o| o.include_usage) == Some(true)
+    }
 }
 
 impl Default for ChatCompletionRequest {
@@ -40,6 +55,7 @@ impl Default for ChatCompletionRequest {
             repeat_penalty: None,
             frequency_penalty: None,
             presence_penalty: None,
+            stream_options: None,
         }
     }
 }
@@ -64,6 +80,7 @@ struct RawChatRequest {
     repeat_penalty: Option<f32>,
     frequency_penalty: Option<f32>,
     presence_penalty: Option<f32>,
+    stream_options: Option<StreamOptions>,
     n: Option<u32>,
     logprobs: Option<bool>,
     top_logprobs: Option<u32>,
@@ -139,6 +156,7 @@ impl TryFrom<RawChatRequest> for ChatCompletionRequest {
             repeat_penalty: raw.repeat_penalty,
             frequency_penalty: raw.frequency_penalty,
             presence_penalty: raw.presence_penalty,
+            stream_options: raw.stream_options,
         })
     }
 }
@@ -250,13 +268,27 @@ pub struct Usage {
     pub total_tokens: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+impl Usage {
+    pub fn new(prompt_tokens: u32, completion_tokens: u32) -> Self {
+        Self {
+            prompt_tokens,
+            completion_tokens,
+            total_tokens: prompt_tokens + completion_tokens,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct ChatCompletionChunk {
     pub id: String,
     pub object: String,
     pub created: i64,
     pub model: String,
     pub choices: Vec<ChatCompletionChunkChoice>,
+    /// Backends attach token counts to the finish chunk or to a later chunk
+    /// without choices. The HTTP layer decides whether the client sees them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -369,6 +401,7 @@ mod tests {
                 },
                 finish_reason: None,
             }],
+            usage: None,
         };
         let json = serde_json::to_string(&chunk).unwrap();
         assert!(!json.contains("\"role\""));

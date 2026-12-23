@@ -249,9 +249,11 @@ impl InferenceBackend for MockBackend {
                     .first()
                     .map(|c| c.message.content.clone())
                     .unwrap_or_default();
-                let _ = tx
-                    .send(chunk(&response.id, &response.model, Some(&content), None))
-                    .await;
+                for (text, finish) in [(Some(content.as_str()), None), (None, Some("stop"))] {
+                    let _ = tx
+                        .send(chunk(&response.id, &response.model, text, finish))
+                        .await;
+                }
                 Ok(())
             }
             MockBehavior::Fail { template } => Err(Self::clone_err(&template)),
@@ -347,6 +349,8 @@ fn chunk(
             },
             finish_reason: finish.map(String::from),
         }],
+        // Same counts as `MockBackend::succeeding`.
+        usage: finish.map(|_| Usage::new(1, 1)),
     }
 }
 

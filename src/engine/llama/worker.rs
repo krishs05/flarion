@@ -169,6 +169,7 @@ fn build_token_chunk(id: &str, created: i64, model: &str, text: &str) -> ChatCom
             },
             finish_reason: None,
         }],
+        usage: None,
     }
 }
 
@@ -239,6 +240,7 @@ fn handle_chat_stream<M: ModelAdapter>(
             },
             finish_reason: None,
         }],
+        usage: None,
     };
     if chunks.blocking_send(role_chunk).is_err() {
         return Ok(());
@@ -290,6 +292,7 @@ fn handle_chat_stream<M: ModelAdapter>(
                 },
                 finish_reason: Some(result.finish_reason.as_str().to_owned()),
             }],
+            usage: Some(Usage::new(result.prompt_tokens, result.completion_tokens)),
         };
         let _ = chunks.blocking_send(final_chunk);
     }
@@ -533,6 +536,7 @@ mod tests {
                 content.push_str(c);
             }
             if chunk.choices[0].finish_reason.is_some() {
+                assert_eq!(chunk.usage.unwrap().completion_tokens, 2);
                 saw_finish = true;
             }
         }
