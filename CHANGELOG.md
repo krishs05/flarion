@@ -11,6 +11,8 @@ All notable changes to Flarion. Format loosely follows [Keep a Changelog](https:
 - **`saved_state_max_mb`**: one RAM budget for all saved conversations. It replaces the fixed 256 MB limit per snapshot, above which long chats were never cached. Conversations now also survive eviction and idle unloads.
 - **`cpu-dispatch` feature**: AVX-512 and AMX kernels, chosen at startup.
 - Speculative decoding while batching (`parallel_slots > 1`) and for sampled, grammar-constrained and penalized requests. Drafts grow up to 32 tokens while they are accepted.
+- **Tool calling** for local models, OpenAI-compatible upstreams and Anthropic, streaming included.
+- `stop` as a string, content part lists, `null` for defaults, `max_completion_tokens`, `frequency_penalty`, `presence_penalty`, the `developer` role and `stream_options.include_usage`.
 
 ### Changed
 
@@ -18,12 +20,15 @@ All notable changes to Flarion. Format loosely follows [Keep a Changelog](https:
 - Requests without a `seed` use a random one instead of 0.
 - Chat templates render through a Jinja engine and always get exactly one BOS token.
 - llama-cpp-2 0.1.161.
+- Parameters that cannot be honored get a `400` instead of being ignored. Malformed JSON bodies get an OpenAI-style error body.
 
 ### Fixed
 
 - Stop sequences are found inside a token, and a partial one is no longer streamed.
 - Closing the connection stops prompt reading and non-streaming generation. The model counts as busy until the work has really ended.
 - A full KV cache in batching mode drops all idle conversations before it fails a request.
+- Cloud streams that break off or report an error no longer end in a clean `[DONE]`.
+- Streamed requests are recorded with their real token counts instead of 0.
 
 ## 0.11.0 — 2026-04-19
 

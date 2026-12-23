@@ -4,14 +4,17 @@
 //! template matcher covers templates that fail to compile or that reject a
 //! conversation, and plain-text formats cover models with neither.
 
+use std::borrow::Cow;
+
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::token::LlamaToken;
 use minijinja::value::{Kwargs, Value};
 use minijinja::{Environment, ErrorKind, context};
 use serde::Serialize;
+use serde_json::json;
 use tracing::warn;
 
-use crate::api::types::ChatMessage;
+use crate::api::types::{ChatCompletionRequest, ChatMessage, FunctionDef, Tool};
 use crate::error::EngineError;
 
 /// Templates ship inside model files, so they are untrusted: bound the work a
@@ -102,9 +105,15 @@ impl JinjaTemplate {
         Ok(Self { env, bos, eos })
     }
 
-    fn render(&self, messages: &[ChatMessage]) -> Result<String, minijinja::Error> {
+    /// `tools` is none, not undefined, without tools, as in Hugging Face.
+    fn render(
+        &self,
+        messages: impl Serialize,
+        tools: Option<&[Tool]>,
+    ) -> Result<String, minijinja::Error> {
         self.env.get_template(TEMPLATE_NAME)?.render(context! {
             messages => Value::from_serialize(messages),
+            tools => Value::from_serialize(tools),
             bos_token => &self.bos,
             eos_token => &self.eos,
             add_generation_prompt => true,
@@ -112,9 +121,116 @@ impl JinjaTemplate {
     }
 }
 
+/// The template for conversations that involve tools. There is no fallback for
+/// these: the model would never learn about the tools.
+pub(super) struct ToolTemplate {
+    jinja: JinjaTemplate,
+    /// Shows the tools on offer to the model.
+    shows_tools: bool,
+    /// Shows earlier calls and their results.
+    shows_calls: bool,
+}
+
+impl ToolTemplate {
+    pub(super) fn compile(source: &str, bos: String, eos: String) -> Option<Self> {
+        let mut template = Self {
+            jinja: JinjaTemplate::compile(source.into(), bos, eos).ok()?,
+            shows_tools: false,
+            shows_calls: false,
+        };
+        // Many templates ignore what they do not know, so try it out.
+        const NAME: &str = "probe_tool";
+        const RESULT: &str = "probe_result";
+        let user = json!({"role": "user", "content": "hi"});
+        let tool = Tool {
+            kind: "function".into(),
+            function: FunctionDef {
+                name: NAME.into(),
+                description: Some("d".into()),
+                parameters: Some(json!({"type": "object", "properties": {}})),
+                strict: None,
+            },
+        };
+        let call = json!({"role": "assistant", "content": "", "tool_calls": [{
+            "id": "call00000", "type": "function",
+            "function": {"name": NAME, "arguments": "{}"},
+        }]});
+        let result = json!({
+            "role": "tool", "content": RESULT, "name": NAME, "tool_call_id": "call00000",
+        });
+        template.shows_tools = template
+            .render(vec![user.clone()], Some(std::slice::from_ref(&tool)))
+            .is_ok_and(|p| p.contains(NAME));
+        template.shows_calls = template
+            .render(vec![user, call, result], None)
+            .is_ok_and(|p| p.contains(NAME) && p.contains(RESULT));
+        Some(template)
+    }
+
+    /// Most templates want call arguments as an object, a few as JSON text.
+    fn render(
+        &self,
+        messages: Vec<serde_json::Value>,
+        tools: Option<&[Tool]>,
+    ) -> Result<String, minijinja::Error> {
+        let mut parsed = messages.clone();
+        let calls = parsed
+            .iter_mut()
+            .filter_map(|m| m.get_mut("tool_calls")?.as_array_mut())
+            .flatten();
+        for call in calls {
+            let arguments = &mut call["function"]["arguments"];
+            if let Some(object) = arguments
+                .as_str()
+                .and_then(|s| serde_json::from_str(s).ok())
+                .filter(serde_json::Value::is_object)
+            {
+                *arguments = object;
+            }
+        }
+        self.jinja
+            .render(parsed, tools)
+            .or_else(|e| self.jinja.render(messages, tools).map_err(|_| e))
+    }
+}
+
+/// Render a request that involves tools, or say why the model cannot take it.
+pub(super) fn render_with_tools(
+    template: Option<&ToolTemplate>,
+    request: &ChatCompletionRequest,
+) -> Result<String, EngineError> {
+    let refuse = |msg: String| Err(EngineError::UnsupportedRequest(msg));
+    let tools = Some(request.offered_tools()).filter(|t| !t.is_empty());
+    let has_calls = request
+        .messages
+        .iter()
+        .any(|m| m.role == "tool" || !m.tool_calls.is_empty());
+    let Some(template) = template.filter(|t| t.shows_tools || tools.is_none()) else {
+        return refuse("tools: this model's chat template does not support tools".into());
+    };
+    if has_calls && !template.shows_calls {
+        return refuse(
+            "messages: this model's chat template does not support tool calls and results".into(),
+        );
+    }
+    let messages = local_roles(&request.messages)
+        .iter()
+        .map(|m| {
+            let mut value = serde_json::to_value(m).unwrap_or_default();
+            // Templates search and concatenate the content, which null breaks.
+            value["content"] = m.content.clone().into();
+            value
+        })
+        .collect();
+    template
+        .render(messages, tools)
+        .or_else(|e| refuse(format!("the model's chat template rejected this request: {e}")))
+}
+
 /// How one loaded model formats conversations.
 pub(super) struct PromptFormatter {
     jinja: Option<JinjaTemplate>,
+    tools: Option<ToolTemplate>,
     raw: Option<LlamaChatTemplate>,
     gemma_turns: bool,
 }
@@ -124,6 +240,7 @@ impl PromptFormatter {
         let Ok(raw) = model.chat_template(None) else {
             return Self {
                 jinja: None,
+                tools: None,
                 raw: None,
                 gemma_turns: false,
             };
@@ -137,11 +254,17 @@ impl PromptFormatter {
         };
         let source = raw.to_string().unwrap_or_default();
         let gemma_turns = source.contains("<start_of_turn>");
+        // Some models ship a separate template for tools.
+        let tools = match model.chat_template(Some("tool_use")).map(|t| t.to_string()) {
+            Ok(Ok(special)) => ToolTemplate::compile(&special, text(vocab.bos()), text(vocab.eos())),
+            _ => ToolTemplate::compile(&source, text(vocab.bos()), text(vocab.eos())),
+        };
         let jinja = JinjaTemplate::compile(source, text(vocab.bos()), text(vocab.eos()))
             .inspect_err(|e| warn!(error = %e, "chat template does not compile; using llama.cpp's built-in matcher"))
             .ok();
         Self {
             jinja,
+            tools,
             raw: Some(raw),
             gemma_turns,
         }
@@ -153,7 +276,7 @@ impl PromptFormatter {
 
     fn format(&self, model: &LlamaModel, messages: &[ChatMessage]) -> Result<String, EngineError> {
         if let Some(jinja) = &self.jinja {
-            match jinja.render(messages) {
+            match jinja.render(messages, None) {
                 Ok(prompt) => return Ok(prompt),
                 // Templates may refuse a conversation (e.g. a system role they
                 // do not know). That concerns this request only.
@@ -183,9 +306,13 @@ impl PromptFormatter {
     pub(super) fn prompt_tokens(
         &self,
         model: &LlamaModel,
-        messages: &[ChatMessage],
+        request: &ChatCompletionRequest,
     ) -> Result<Vec<LlamaToken>, EngineError> {
-        let prompt = self.format(model, messages)?;
+        let prompt = if request.uses_tools() {
+            render_with_tools(self.tools.as_ref(), request)?
+        } else {
+            self.format(model, &local_roles(&request.messages))?
+        };
         let vocab = model.vocab();
         let mut tokens = vocab.tokenize(prompt.as_bytes(), false, true);
         if vocab.should_add_bos() {
@@ -198,6 +325,21 @@ impl PromptFormatter {
         }
         Ok(tokens)
     }
+}
+
+/// OpenAI renamed `system` to `developer`; model templates only know the old
+/// name.
+fn local_roles(messages: &[ChatMessage]) -> Cow<'_, [ChatMessage]> {
+    if !messages.iter().any(|m| m.role == "developer") {
+        return Cow::Borrowed(messages);
+    }
+    let mut messages = messages.to_vec();
+    for m in &mut messages {
+        if m.role == "developer" {
+            m.role = "system".into();
+        }
+    }
+    Cow::Owned(messages)
 }
 
 /// Jinja templates usually print the BOS themselves, the other paths do not.
@@ -241,12 +383,13 @@ mod tests {
             .map(|(role, content)| ChatMessage {
                 role: (*role).into(),
                 content: (*content).into(),
+                ..Default::default()
             })
             .collect()
     }
 
     fn render(src: &str, m: &[ChatMessage]) -> Result<String, minijinja::Error> {
-        JinjaTemplate::compile(src.into(), "<s>".into(), "</s>".into())?.render(m)
+        JinjaTemplate::compile(src.into(), "<s>".into(), "</s>".into())?.render(m, None)
     }
 
     #[test]
@@ -288,6 +431,83 @@ mod tests {
         let mut none = vec![LlamaToken(5)];
         ensure_bos(&mut none, LlamaToken(-1));
         assert_eq!(none.len(), 1);
+    }
+
+    #[test]
+    fn developer_messages_become_system_messages() {
+        let m = msgs(&[("developer", "s"), ("user", "u")]);
+        let roles: Vec<_> = local_roles(&m).iter().map(|m| m.role.clone()).collect();
+        assert_eq!(roles, ["system", "user"]);
+        assert!(matches!(local_roles(&m[1..]), Cow::Borrowed(_)));
+    }
+
+    const QWEN: &str = r#"{% if tools %}<tools>{% for t in tools %}{{ t | tojson }}{% endfor %}</tools>
+{% endif %}{% for m in messages %}{{ m.role }}:{{ m.content.strip() }}{% for c in m.tool_calls or [] %}<tool_call>{"name": "{{ c.function.name }}", "arguments": {{ c.function.arguments | tojson }}}</tool_call>{% endfor %};{% endfor %}"#;
+
+    fn tool_request(tools: bool) -> ChatCompletionRequest {
+        let tool = json!({"type": "function", "function": {
+            "name": "f", "parameters": {"type": "object", "properties": {}},
+        }});
+        let call = json!({"id": "1", "type": "function", "function": {
+            "name": "f", "arguments": "{\"b\":1,\"a\":2}",
+        }});
+        serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "developer", "content": "s"},
+                {"role": "assistant", "content": null, "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "1", "content": "42"},
+            ],
+            "tools": if tools { json!([tool]) } else { json!(null) },
+        }))
+        .unwrap()
+    }
+
+    fn compile(src: &str) -> Option<ToolTemplate> {
+        ToolTemplate::compile(src, String::new(), String::new())
+    }
+
+    #[test]
+    fn tools_and_calls_reach_the_template() {
+        let prompt = render_with_tools(compile(QWEN).as_ref(), &tool_request(true)).unwrap();
+        assert_eq!(
+            prompt,
+            concat!(
+                r#"<tools>{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}</tools>"#,
+                "\n",
+                r#"system:s;assistant:<tool_call>{"name": "f", "arguments": {"b": 1, "a": 2}}</tool_call>;tool:42;"#
+            )
+        );
+        // Earlier calls are shown even when no tools are offered any more.
+        let prompt = render_with_tools(compile(QWEN).as_ref(), &tool_request(false)).unwrap();
+        assert!(prompt.starts_with("system:s;assistant:<tool_call>"));
+    }
+
+    #[test]
+    fn templates_that_concatenate_arguments_get_text() {
+        let src = "{% for m in messages %}{% for c in m.tool_calls or [] %}{{ c.function.name + c.function.arguments }}{% endfor %}{{ m.content }}{% endfor %}";
+        let prompt = render_with_tools(compile(src).as_ref(), &tool_request(false)).unwrap();
+        assert_eq!(prompt, r#"sf{"b":1,"a":2}42"#);
+    }
+
+    #[test]
+    fn templates_without_tool_support_are_refused() {
+        let refused = |src: Option<&str>, tools| {
+            let template = src.and_then(compile);
+            match render_with_tools(template.as_ref(), &tool_request(tools)) {
+                Err(EngineError::UnsupportedRequest(msg)) => msg,
+                other => panic!("{other:?}"),
+            }
+        };
+        let plain = "{% for m in messages %}{{ m.content }}{% endfor %}";
+        assert!(refused(Some(plain), true).starts_with("tools:"));
+        assert!(refused(Some(plain), false).starts_with("messages:"));
+        assert!(refused(None, true).starts_with("tools:"));
+        assert!(refused(Some("{% broken"), true).starts_with("tools:"));
+        let strict = format!(
+            "{{% if messages[0].role == 'system' %}}{{{{ raise_exception('no system') }}}}{{% endif %}}{QWEN}"
+        );
+        assert!(refused(Some(&strict), true).contains("no system"));
     }
 
     #[test]

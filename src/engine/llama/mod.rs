@@ -4,6 +4,7 @@ mod protocol;
 mod reply_text;
 mod suspend;
 mod template;
+mod tools;
 mod worker;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -18,6 +19,7 @@ use tracing::{info, warn};
 use crate::api::types::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse};
 use crate::config::ModelConfig;
 use crate::engine::backend::{Evictor, InferenceBackend, ModelInfo};
+use crate::engine::gguf::GgufSummary;
 use crate::engine::scheduling::{Placement, ResolvedPlacement, Scheduler};
 use crate::error::EngineError;
 
@@ -25,6 +27,7 @@ use inference::LlamaAdapter;
 use protocol::{InFlightGuard, WorkerCommand};
 pub use suspend::{LocalLimits, StateBudget};
 use suspend::{CarrySlot, LoadArgs, SuspendGate};
+use template::ToolTemplate;
 
 /// Longest wait for a reply to reach a token boundary and copy its state.
 /// Loads of other models wait meanwhile, so this stays short.
@@ -74,6 +77,9 @@ pub struct LlamaBackend {
     carry: CarrySlot,
     /// Gate of the current worker thread.
     gate: std::sync::Mutex<Option<Arc<SuspendGate>>>,
+    /// Read from the model file on first use, so that requests with tools can
+    /// be checked before the model is loaded. `None` when there is none.
+    tool_template: OnceCell<Option<ToolTemplate>>,
 }
 
 fn now_unix_ms() -> u64 {
@@ -121,6 +127,7 @@ impl LlamaBackend {
             limits: LocalLimits::default(),
             carry: CarrySlot::default(),
             gate: std::sync::Mutex::new(None),
+            tool_template: OnceCell::new(),
         })
     }
 
@@ -184,6 +191,23 @@ impl LlamaBackend {
             drop(coordinator);
             tokio::time::sleep(VRAM_POLL_INTERVAL).await;
         }
+    }
+
+    /// Fails when the model file cannot be read, which loading will report.
+    async fn tool_template(&self) -> Result<Option<&ToolTemplate>, EngineError> {
+        let read = || async {
+            let path = self.config.path.clone().unwrap_or_default();
+            let failed = |e: String| EngineError::ModelLoadFailed(e);
+            tokio::task::spawn_blocking(move || {
+                let header = GgufSummary::read(&path).map_err(|e| failed(e.to_string()))?;
+                Ok(header
+                    .tool_template()
+                    .and_then(|t| ToolTemplate::compile(t, String::new(), String::new())))
+            })
+            .await
+            .map_err(|e| failed(e.to_string()))?
+        };
+        Ok(self.tool_template.get_or_try_init(read).await?.as_ref())
     }
 
     /// Resolve the current placement. If Auto, pick the device with the
@@ -651,10 +675,26 @@ impl InferenceBackend for LlamaBackend {
         self.ensure_loaded().await
     }
 
+    async fn validate(&self, request: &ChatCompletionRequest) -> Result<(), EngineError> {
+        let refuse = |msg: &str| EngineError::UnsupportedRequest(msg.into());
+        inference::resolve_grammar_gbnf(request.response_format.as_ref()).map_err(|_| {
+            refuse("response_format.json_schema.schema: invalid or unsupported JSON Schema")
+        })?;
+        inference::resolve_grammar_gbnf(tools::constraint(request).as_ref())
+            .map_err(|_| refuse("tools: a parameters schema is invalid or unsupported"))?;
+        if request.uses_tools()
+            && let Ok(template) = self.tool_template().await
+        {
+            template::render_with_tools(template, request)?;
+        }
+        Ok(())
+    }
+
     async fn chat_completion(
         &self,
-        request: ChatCompletionRequest,
+        mut request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, EngineError> {
+        let parser = tools::prepare(&mut request);
         let (guard, cmd_tx) = self.ensure_loaded_for_request().await?;
         let (ack_tx, ack_rx) = oneshot::channel();
         cmd_tx
@@ -665,26 +705,42 @@ impl InferenceBackend for LlamaBackend {
             })
             .await
             .map_err(|_| EngineError::BackendPoisoned)?;
-        ack_rx.await.map_err(|_| EngineError::BackendPoisoned)?
+        let response = ack_rx.await.map_err(|_| EngineError::BackendPoisoned)??;
+        Ok(match parser {
+            Some(parser) => tools::parse_response(parser, response),
+            None => response,
+        })
     }
 
     async fn chat_completion_stream(
         &self,
-        request: ChatCompletionRequest,
+        mut request: ChatCompletionRequest,
         tx: mpsc::Sender<ChatCompletionChunk>,
     ) -> Result<(), EngineError> {
+        let parser = tools::prepare(&mut request);
         let (guard, cmd_tx) = self.ensure_loaded_for_request().await?;
         let (done_tx, done_rx) = oneshot::channel();
+        let (chunks, forward) = match parser {
+            Some(parser) => {
+                let (chunks, rx) = mpsc::channel(tx.max_capacity());
+                (chunks, Some(tools::forward_stream(parser, rx, tx)))
+            }
+            None => (tx, None),
+        };
         cmd_tx
             .send(WorkerCommand::ChatStream {
                 request,
-                chunks: tx,
+                chunks,
                 done: done_tx,
                 guard: Some(guard),
             })
             .await
             .map_err(|_| EngineError::BackendPoisoned)?;
-        done_rx.await.map_err(|_| EngineError::BackendPoisoned)?
+        let done = match forward {
+            Some(forward) => tokio::join!(forward, done_rx).1,
+            None => done_rx.await,
+        };
+        done.map_err(|_| EngineError::BackendPoisoned)?
     }
 
     fn model_info(&self) -> ModelInfo {
@@ -914,6 +970,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
@@ -925,6 +982,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         }
     }
 

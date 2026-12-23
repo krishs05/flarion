@@ -27,6 +27,7 @@ pub async fn run(args: super::ChatArgs) -> anyhow::Result<()> {
         messages.push(crate::api::types::ChatMessage {
             role: "system".into(),
             content: sys.clone(),
+            ..Default::default()
         });
     }
 
@@ -58,6 +59,7 @@ pub async fn run(args: super::ChatArgs) -> anyhow::Result<()> {
                         messages.push(crate::api::types::ChatMessage {
                             role: "system".into(),
                             content: sys.clone(),
+                            ..Default::default()
                         });
                     }
                     println!("(history cleared)");
@@ -80,6 +82,7 @@ pub async fn run(args: super::ChatArgs) -> anyhow::Result<()> {
         messages.push(crate::api::types::ChatMessage {
             role: "user".into(),
             content: trimmed.to_string(),
+            ..Default::default()
         });
 
         let req = crate::api::types::ChatCompletionRequest {
@@ -95,6 +98,7 @@ pub async fn run(args: super::ChatArgs) -> anyhow::Result<()> {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
 
         let collected = send_and_stream(&client, req).await;
@@ -102,6 +106,7 @@ pub async fn run(args: super::ChatArgs) -> anyhow::Result<()> {
             messages.push(crate::api::types::ChatMessage {
                 role: "assistant".into(),
                 content: collected,
+                ..Default::default()
             });
         }
     }

@@ -4,12 +4,13 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::api::types::{ChatCompletionChunk, ChatCompletionRequest};
+use crate::api::extract::ApiJson;
+use crate::api::types::{ChatCompletionChunk, ChatCompletionRequest, Usage};
 use crate::error::ApiError;
 
 /// Hard ceiling for `messages.len()`. The 1 MiB body limit already bounds
@@ -48,8 +49,7 @@ impl Drop for InFlightGuard {
 /// RAII guard for the streaming path. Moved into `done_stream` so it is
 /// consumed (and disarmed) when the terminal SSE future resolves. If the
 /// client disconnects before `done_stream` runs, the future is dropped,
-/// taking the guard with it; Drop decrements the counter without emitting
-/// an event (can't `.await` from Drop).
+/// taking the guard with it; Drop then records the request as canceled.
 struct InFlightStreamGuard {
     admin: Option<Arc<crate::admin::state::AdminState>>,
     model_id: String,
@@ -61,15 +61,14 @@ struct InFlightStreamGuard {
 
 impl InFlightStreamGuard {
     /// Called from `done_stream` on clean terminus — disarms, decrements the
-    /// counter, emits the admin event classified by `status`.
-    /// `status` is one of: "success" | "canceled" | "server_error".
-    async fn finalize(mut self, status: &str, err_reason: Option<String>) {
+    /// counter, emits `Completed`, or `Failed` when there is an `err_reason`.
+    async fn finalize(mut self, usage: Option<&Usage>, err_reason: Option<String>) {
         self.armed = false;
         let Some(admin) = self.admin.take() else { return };
         admin.tracker.in_flight_dec(&self.model_id);
         let duration_ms = self.started.elapsed().as_millis() as u64;
-        let event = match status {
-            "success" => crate::admin::types::RequestEvent::Completed {
+        let event = match err_reason {
+            None => crate::admin::types::RequestEvent::Completed {
                 id: std::mem::take(&mut self.req_id),
                 ts: chrono::Utc::now().to_rfc3339(),
                 route: None,
@@ -79,20 +78,14 @@ impl InFlightStreamGuard {
                 status: "ok".into(),
                 ttft_ms: None,
                 duration_ms,
-                prompt_tokens: 0,
-                completion_tokens: 0,
+                prompt_tokens: usage.map_or(0, |u| u.prompt_tokens as u64),
+                completion_tokens: usage.map_or(0, |u| u.completion_tokens as u64),
             },
-            "canceled" => crate::admin::types::RequestEvent::Canceled {
+            Some(reason) => crate::admin::types::RequestEvent::Failed {
                 id: std::mem::take(&mut self.req_id),
                 ts: chrono::Utc::now().to_rfc3339(),
                 backend: std::mem::take(&mut self.backend_id),
-                duration_ms,
-            },
-            _ => crate::admin::types::RequestEvent::Failed {
-                id: std::mem::take(&mut self.req_id),
-                ts: chrono::Utc::now().to_rfc3339(),
-                backend: std::mem::take(&mut self.backend_id),
-                reason: err_reason.unwrap_or_else(|| status.to_string()),
+                reason,
                 duration_ms,
             },
         };
@@ -102,20 +95,50 @@ impl InFlightStreamGuard {
 
 /// If the SSE stream is dropped mid-flight (client disconnect), `done_stream`
 /// is dropped without running, so `finalize` never fires. Drop here balances
-/// the counter. No event is emitted because Drop can't `.await`.
+/// the counter and counts the cancel. Recording the event needs an `.await`,
+/// so that part moves to a task.
 impl Drop for InFlightStreamGuard {
     fn drop(&mut self) {
-        if self.armed
-            && let Some(admin) = &self.admin {
-                admin.tracker.in_flight_dec(&self.model_id);
-            }
+        if !self.armed {
+            return;
+        }
+        count_stream("canceled");
+        let Some(admin) = self.admin.take() else { return };
+        admin.tracker.in_flight_dec(&self.model_id);
+        let event = crate::admin::types::RequestEvent::Canceled {
+            id: std::mem::take(&mut self.req_id),
+            ts: chrono::Utc::now().to_rfc3339(),
+            backend: std::mem::take(&mut self.backend_id),
+            duration_ms: self.started.elapsed().as_millis() as u64,
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { admin.tracker.record(event).await });
+        }
     }
+}
+
+fn count_stream(status: &'static str) {
+    metrics::counter!(
+        REQUESTS_TOTAL,
+        "route" => "streaming",
+        "backend" => "streaming",
+        "status" => status,
+    )
+    .increment(1);
+}
+
+/// What the terminal SSE events need to know about the chunks before them.
+#[derive(Default)]
+struct StreamTail {
+    finished: bool,
+    /// The final `choices: []` chunk, ready to send.
+    usage_chunk: Option<ChatCompletionChunk>,
 }
 
 pub async fn chat_completions(
     State(state): State<crate::server::ApiState>,
     headers: HeaderMap,
-    Json(mut request): Json<ChatCompletionRequest>,
+    ApiJson(mut request): ApiJson<ChatCompletionRequest>,
 ) -> Result<axum::response::Response, ApiError> {
     let start = Instant::now();
     let registry = state.registry.clone();
@@ -145,9 +168,20 @@ pub async fn chat_completions(
         request.max_tokens = cap;
     }
 
+    let header_map = if backend.needs_headers() {
+        headers_to_map(&headers)
+    } else {
+        std::collections::HashMap::new()
+    };
+    // Routes pick their targets by header, so validation sees them too.
+    REQUEST_HEADERS
+        .scope(header_map.clone(), backend.validate(&request))
+        .await?;
+
     let prompt_tokens = estimate_prompt_tokens(&request) as f64;
     let model_id = request.model.clone();
     let is_stream = request.stream;
+    let include_usage = request.wants_stream_usage();
 
     let req_id = if admin.is_some() {
         format!("req_{}", uuid::Uuid::new_v4().simple())
@@ -184,11 +218,6 @@ pub async fn chat_completions(
 
         let (tx, rx) = tokio::sync::mpsc::channel::<ChatCompletionChunk>(256);
         let backend_clone = backend.clone();
-        let header_map = if backend.needs_headers() {
-            headers_to_map(&headers)
-        } else {
-            std::collections::HashMap::new()
-        };
 
         // Surface a terminal failure (if any) from the background task to the
         // SSE stream. A oneshot is enough: only the first failure matters.
@@ -210,14 +239,31 @@ pub async fn chat_completions(
             }
         });
 
-        let saw_finish = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let saw_finish_w = saw_finish.clone();
+        let tail = Arc::new(Mutex::new(StreamTail::default()));
+        let tail_w = tail.clone();
         let mut encoder = FastSseChunkEncoder::new();
-        let stream = ReceiverStream::new(rx).map(move |chunk| {
-            if chunk.choices.iter().any(|c| c.finish_reason.is_some()) {
-                saw_finish_w.store(true, std::sync::atomic::Ordering::Release);
+        let stream = ReceiverStream::new(rx).filter_map(move |mut chunk| {
+            let finished = chunk.choices.iter().any(|c| c.finish_reason.is_some());
+            let usage = chunk.usage.take();
+            if finished || usage.is_some() {
+                let mut tail = tail_w.lock().unwrap_or_else(|e| e.into_inner());
+                tail.finished |= finished;
+                if usage.is_some() {
+                    tail.usage_chunk = Some(ChatCompletionChunk {
+                        id: chunk.id.clone(),
+                        object: chunk.object.clone(),
+                        created: chunk.created,
+                        model: chunk.model.clone(),
+                        choices: Vec::new(),
+                        usage,
+                    });
+                }
             }
-            match encoder.encode(&chunk) {
+            // Upstreams send usage on its own; the client gets it at the end.
+            if chunk.choices.is_empty() {
+                return None;
+            }
+            Some(match encoder.encode(&chunk) {
                 Ok(data) => Ok::<_, Infallible>(Event::default().data(data)),
                 Err(e) => {
                     // Serialization failure is a bug in our own types; emit
@@ -227,57 +273,64 @@ pub async fn chat_completions(
                         .event("error")
                         .data(r#"{"error":{"message":"internal serialization error","type":"server_error","code":"internal_error"}}"#))
                 }
-            }
+            })
         });
-        let saw_finish_for_counter = saw_finish.clone();
         let done_stream = futures_util::stream::once(async move {
             // Emit a terminal `error` SSE event (if any) before the standard
             // `[DONE]` sentinel, so clients can distinguish clean finish
             // from upstream failure.
-            let err = err_rx.await.ok();
+            let mut err = err_rx.await.ok();
+            let StreamTail {
+                finished,
+                usage_chunk,
+            } = std::mem::take(&mut *tail.lock().unwrap_or_else(|e| e.into_inner()));
+            // The client is still here, so a missing finish_reason means that
+            // the reply was cut short, whatever the backend says.
+            if err.is_none() && !finished {
+                err = Some("stream ended before the reply was complete".into());
+            }
 
-            let status = if err.is_some() {
-                "server_error"
-            } else if saw_finish_for_counter.load(std::sync::atomic::Ordering::Acquire) {
-                "success"
-            } else {
-                // No finish_reason and no error → client-disconnect cancel.
-                "canceled"
-            };
-            metrics::counter!(
-                REQUESTS_TOTAL,
+            let usage = usage_chunk.as_ref().and_then(|c| c.usage.as_ref());
+            count_stream(if err.is_some() { "server_error" } else { "success" });
+            // route/backend labels aren't known when streaming, so use a
+            // coarse "streaming" label for the token histograms.
+            metrics::histogram!(
+                PROMPT_TOKENS,
                 "route" => "streaming",
                 "backend" => "streaming",
-                "status" => status,
             )
-            .increment(1);
+            .record(usage.map_or(prompt_tokens, |u| u.prompt_tokens as f64));
+            if let Some(usage) = usage {
+                metrics::histogram!(
+                    COMPLETION_TOKENS,
+                    "route" => "streaming",
+                    "backend" => "streaming",
+                )
+                .record(usage.completion_tokens as f64);
+            }
 
             // Admin lifecycle event — disarms guard, decrements counter, records event.
-            guard.finalize(status, err.clone()).await;
+            guard.finalize(usage, err.clone()).await;
 
-            let data = match err {
-                Some(msg) => {
-                    let body = serde_json::json!({
-                        "error": { "message": msg, "type": "server_error", "code": "upstream_error" }
-                    });
-                    return Ok::<_, Infallible>(
-                        Event::default().event("error").data(body.to_string()),
-                    );
-                }
-                None => "[DONE]".to_string(),
-            };
-            Ok::<_, Infallible>(Event::default().data(data))
+            if let Some(msg) = err {
+                let body = serde_json::json!({
+                    "error": { "message": msg, "type": "server_error", "code": "upstream_error" }
+                });
+                return vec![Event::default().event("error").data(body.to_string())];
+            }
+            let mut events = Vec::with_capacity(2);
+            if include_usage
+                && let Some(data) = usage_chunk.and_then(|c| serde_json::to_string(&c).ok())
+            {
+                events.push(Event::default().data(data));
+            }
+            events.push(Event::default().data("[DONE]"));
+            events
+        });
+        let done_stream = futures_util::StreamExt::flat_map(done_stream, |events| {
+            futures_util::stream::iter(events.into_iter().map(Ok::<_, Infallible>))
         });
         let combined = stream.chain(done_stream);
-
-        // route/backend labels aren't known before the first chunk flushes,
-        // so use a coarse "streaming" label for the prompt-tokens histogram.
-        metrics::histogram!(
-            PROMPT_TOKENS,
-            "route" => "streaming",
-            "backend" => "streaming",
-        )
-        .record(prompt_tokens);
 
         Ok(Sse::new(combined)
             .keep_alive(KeepAlive::default())
@@ -295,11 +348,6 @@ pub async fn chat_completions(
             }).await;
         }
 
-        let header_map = if backend.needs_headers() {
-            headers_to_map(&headers)
-        } else {
-            std::collections::HashMap::new()
-        };
         let (result, trace) = with_trace(async move {
             REQUEST_HEADERS
                 .scope(
@@ -327,7 +375,11 @@ pub async fn chat_completions(
             "route" => route_label.clone(),
             "backend" => backend_label.clone(),
         )
-        .record(prompt_tokens);
+        .record(
+            result
+                .as_ref()
+                .map_or(prompt_tokens, |r| r.usage.prompt_tokens as f64),
+        );
 
         // Emit terminal lifecycle event; guard drops at function return and
         // decrements the in-flight counter exactly once.
@@ -502,7 +554,10 @@ impl FastSseChunkEncoder {
             return serde_json::to_string(chunk);
         }
         let choice = &chunk.choices[0];
-        if choice.delta.role.is_some() || choice.finish_reason.is_some() {
+        if choice.delta.role.is_some()
+            || choice.delta.tool_calls.is_some()
+            || choice.finish_reason.is_some()
+        {
             return serde_json::to_string(chunk);
         }
         let Some(content) = choice.delta.content.as_deref() else {
@@ -540,7 +595,7 @@ mod admin_emission_tests {
     fn mk_request(model: &str, stream: bool) -> ChatCompletionRequest {
         ChatCompletionRequest {
             model: model.into(),
-            messages: vec![ChatMessage { role: "user".into(), content: "hi".into() }],
+            messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }],
             stream,
             temperature: 0.7,
             top_p: 0.9,
@@ -551,6 +606,7 @@ mod admin_emission_tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         }
     }
 
@@ -568,7 +624,7 @@ mod admin_emission_tests {
         let _resp = chat_completions(
             State(state),
             HeaderMap::new(),
-            Json(mk_request("m", false)),
+            ApiJson(mk_request("m", false)),
         ).await.unwrap();
 
         let events = admin.tracker.tail(10).await;
@@ -587,7 +643,7 @@ mod admin_emission_tests {
         let _resp = chat_completions(
             State(state),
             HeaderMap::new(),
-            Json(mk_request("m", false)),
+            ApiJson(mk_request("m", false)),
         ).await.unwrap();
         // No panic, handler returns Ok — assertion is behavioral absence of effects.
     }
@@ -611,7 +667,7 @@ mod admin_emission_tests {
         let resp = chat_completions(
             State(state),
             HeaderMap::new(),
-            Json(mk_request("m", true)),
+            ApiJson(mk_request("m", true)),
         ).await.unwrap();
 
         // Drain the SSE body so done_stream runs to completion.
@@ -625,9 +681,47 @@ mod admin_emission_tests {
         assert!(events.len() >= 2, "expected at least Started + Completed, got: {events:?}");
         assert!(matches!(events.first(), Some(crate::admin::types::RequestEvent::Started { .. })),
             "first event: {:?}", events.first());
-        assert!(matches!(events.last(), Some(crate::admin::types::RequestEvent::Completed { .. })),
+        assert!(matches!(events.last(), Some(crate::admin::types::RequestEvent::Completed {
+                prompt_tokens: 1, completion_tokens: 1, ..
+            })),
             "last event: {:?}", events.last());
         assert_eq!(admin.tracker.in_flight("m"), 0, "counter must be balanced");
+    }
+}
+
+#[cfg(test)]
+mod stream_guard_tests {
+    use super::*;
+    use crate::admin::state::AdminState;
+    use crate::admin::types::RequestEvent;
+    use crate::engine::registry::BackendRegistry;
+
+    #[tokio::test]
+    async fn a_dropped_stream_is_recorded_as_canceled() {
+        let admin = Arc::new(AdminState::new(
+            Arc::new(BackendRegistry::new()),
+            Vec::new(),
+            Arc::new(crate::config::FlarionConfig::default()),
+            "127.0.0.1:0".into(),
+            100,
+        ));
+        admin.tracker.in_flight_inc("m");
+        drop(InFlightStreamGuard {
+            admin: Some(admin.clone()),
+            model_id: "m".into(),
+            req_id: "r".into(),
+            started: Instant::now(),
+            backend_id: "m".into(),
+            armed: true,
+        });
+        assert_eq!(admin.tracker.in_flight("m"), 0);
+        // The event is recorded by a spawned task on this same thread.
+        tokio::task::yield_now().await;
+        let events = admin.tracker.tail(10).await;
+        assert!(
+            matches!(&events[..], [RequestEvent::Canceled { id, .. }] if id == "r"),
+            "{events:?}"
+        );
     }
 }
 
@@ -647,9 +741,11 @@ mod fast_sse_encoder_tests {
                 delta: ChatDelta {
                     role: None,
                     content: Some(content.into()),
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
+            usage: None,
         }
     }
 
@@ -690,9 +786,11 @@ mod fast_sse_encoder_tests {
                     delta: ChatDelta {
                         role: None,
                         content: Some("custom-obj".into()),
+                        ..Default::default()
                     },
                     finish_reason: None,
                 }],
+                usage: None,
             },
         ];
         for chunk in chunks {
@@ -715,9 +813,10 @@ mod fast_sse_encoder_tests {
                 model: "m".into(),
                 choices: vec![ChatCompletionChunkChoice {
                     index: 0,
-                    delta: ChatDelta { role: Some("assistant".into()), content: None },
+                    delta: ChatDelta { role: Some("assistant".into()), content: None, ..Default::default() },
                     finish_reason: None,
                 }],
+                usage: None,
             },
             // Role + content chunk
             ChatCompletionChunk {
@@ -727,9 +826,10 @@ mod fast_sse_encoder_tests {
                 model: "m".into(),
                 choices: vec![ChatCompletionChunkChoice {
                     index: 0,
-                    delta: ChatDelta { role: Some("assistant".into()), content: Some("hi".into()) },
+                    delta: ChatDelta { role: Some("assistant".into()), content: Some("hi".into()), ..Default::default() },
                     finish_reason: None,
                 }],
+                usage: None,
             },
             // Final chunk with finish_reason
             ChatCompletionChunk {
@@ -739,9 +839,10 @@ mod fast_sse_encoder_tests {
                 model: "m".into(),
                 choices: vec![ChatCompletionChunkChoice {
                     index: 0,
-                    delta: ChatDelta { role: None, content: None },
+                    delta: ChatDelta { role: None, content: None, ..Default::default() },
                     finish_reason: Some("stop".into()),
                 }],
+                usage: None,
             },
             // Multi-choice chunk
             ChatCompletionChunk {
@@ -752,15 +853,16 @@ mod fast_sse_encoder_tests {
                 choices: vec![
                     ChatCompletionChunkChoice {
                         index: 0,
-                        delta: ChatDelta { role: None, content: Some("a".into()) },
+                        delta: ChatDelta { role: None, content: Some("a".into()), ..Default::default() },
                         finish_reason: None,
                     },
                     ChatCompletionChunkChoice {
                         index: 1,
-                        delta: ChatDelta { role: None, content: Some("b".into()) },
+                        delta: ChatDelta { role: None, content: Some("b".into()), ..Default::default() },
                         finish_reason: None,
                     },
                 ],
+                usage: None,
             },
             // Empty choices
             ChatCompletionChunk {
@@ -769,6 +871,7 @@ mod fast_sse_encoder_tests {
                 created: 100,
                 model: "m".into(),
                 choices: vec![],
+                usage: None,
             },
         ];
         for chunk in fallbacks {

@@ -298,6 +298,10 @@ OpenAI-compatible surface:
 | `GET`  | `/health` | Liveness check (always public) |
 | `GET`  | `/metrics` | Prometheus exposition (when enabled) |
 
+**Tool calling.** `tools`, `tool_choice` and `parallel_tool_calls` work for local and cloud models, streaming included. Local models need a chat template with tool support and must write calls as `<tool_call>{...}</tool_call>` (Hermes, Qwen) or bare JSON (Llama 3.x). `tool_choice` `"required"` or a named function constrains a local model by grammar to exactly one call.
+
+Parameters that Flarion cannot honor (`n > 1`, `logprobs`, image or audio content, ...) get a `400` instead of being ignored.
+
 ## Streaming
 
 v0.6.0 switched to true token-by-token streaming. Chunks arrive progressively as tokens are generated, matching the OpenAI streaming contract. OpenAI SDK, LangChain, raw SSE parsers — all work unchanged.

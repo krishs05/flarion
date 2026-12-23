@@ -3,10 +3,12 @@ use std::time::Duration;
 use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::api::types::{
     ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice, ChatCompletionRequest,
-    ChatCompletionResponse, ChatDelta, ChatMessage, Usage,
+    ChatCompletionResponse, ChatDelta, ChatMessage, FunctionCall, ResponseFormat, Tool, ToolCall,
+    ToolCallDelta, ToolChoice, Usage,
 };
 use crate::config::ModelConfig;
 use crate::engine::backend::{InferenceBackend, ModelInfo};
@@ -117,12 +119,27 @@ struct AnthropicRequest {
     stop_sequences: Option<Vec<String>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stream: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<AnthropicTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<Value>,
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicTool {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    input_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    strict: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
 struct AnthropicMessage {
     role: String,
-    content: String,
+    /// A string, or a list of blocks for tool calls and results.
+    content: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -135,12 +152,19 @@ struct AnthropicResponse {
     usage: AnthropicUsage,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct AnthropicContent {
     #[serde(rename = "type")]
     content_type: String,
     #[serde(default)]
     text: String,
+    // Set for `tool_use` blocks.
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    input: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,7 +182,7 @@ enum AnthropicStreamEvent {
     #[serde(rename = "content_block_start")]
     ContentBlockStart {
         index: u32,
-        content_block: serde_json::Value,
+        content_block: AnthropicContent,
     },
     #[serde(rename = "content_block_delta")]
     ContentBlockDelta {
@@ -187,6 +211,9 @@ struct AnthropicContentDelta {
     delta_type: String,
     #[serde(default)]
     text: String,
+    /// A fragment of a tool call's arguments.
+    #[serde(default)]
+    partial_json: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -195,8 +222,8 @@ struct AnthropicMessageDelta {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct AnthropicUsageDelta {
+    /// Cumulative over the whole message.
     output_tokens: u32,
 }
 
@@ -204,26 +231,47 @@ fn to_anthropic_request(
     req: &ChatCompletionRequest,
     upstream_model: &str,
     stream: bool,
-) -> AnthropicRequest {
+) -> Result<AnthropicRequest, EngineError> {
     let mut system: Option<String> = None;
     let mut messages: Vec<AnthropicMessage> = Vec::new();
 
     for m in &req.messages {
         match m.role.as_str() {
-            "system" => {
+            "system" | "developer" => {
                 system = Some(match system.take() {
                     Some(prev) => format!("{prev}\n\n{}", m.content),
                     None => m.content.clone(),
                 });
             }
+            "tool" => {
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": m.tool_call_id,
+                    "content": m.content,
+                });
+                // All results of one turn belong in a single user message.
+                match messages.last_mut().map(|last| &mut last.content) {
+                    Some(Value::Array(blocks)) if blocks[0]["type"] == "tool_result" => {
+                        blocks.push(block);
+                    }
+                    _ => messages.push(AnthropicMessage {
+                        role: "user".into(),
+                        content: vec![block].into(),
+                    }),
+                }
+            }
             other => messages.push(AnthropicMessage {
                 role: other.to_string(),
-                content: m.content.clone(),
+                content: if m.tool_calls.is_empty() {
+                    m.content.clone().into()
+                } else {
+                    tool_use_blocks(m)?.into()
+                },
             }),
         }
     }
 
-    AnthropicRequest {
+    Ok(AnthropicRequest {
         model: upstream_model.to_string(),
         messages,
         system,
@@ -236,7 +284,78 @@ fn to_anthropic_request(
             Some(req.stop.clone())
         },
         stream,
+        tools: req.tools.iter().map(to_anthropic_tool).collect(),
+        tool_choice: to_anthropic_tool_choice(req),
+    })
+}
+
+fn to_anthropic_tool(tool: &Tool) -> AnthropicTool {
+    let function = &tool.function;
+    AnthropicTool {
+        name: function.name.clone(),
+        description: function.description.clone(),
+        input_schema: function
+            .parameters
+            .clone()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+        strict: function.strict.filter(|s| *s),
     }
+}
+
+fn to_anthropic_tool_choice(req: &ChatCompletionRequest) -> Option<Value> {
+    if req.tools.is_empty() {
+        return None;
+    }
+    let one_call = req.parallel_tool_calls == Some(false);
+    let mut choice = match &req.tool_choice {
+        Some(ToolChoice::None) => return Some(json!({"type": "none"})),
+        None if !one_call => return None,
+        None | Some(ToolChoice::Auto) => json!({"type": "auto"}),
+        Some(ToolChoice::Required) => json!({"type": "any"}),
+        Some(ToolChoice::Function(name)) => json!({"type": "tool", "name": name}),
+    };
+    if one_call {
+        choice["disable_parallel_tool_use"] = true.into();
+    }
+    Some(choice)
+}
+
+/// An assistant turn with tool calls, as Anthropic content blocks.
+fn tool_use_blocks(m: &ChatMessage) -> Result<Vec<Value>, EngineError> {
+    let mut blocks = Vec::new();
+    // Anthropic refuses empty text blocks.
+    if !m.content.is_empty() {
+        blocks.push(json!({"type": "text", "text": m.content}));
+    }
+    for call in &m.tool_calls {
+        let arguments = match call.function.arguments.trim() {
+            "" => "{}",
+            other => other,
+        };
+        let input: serde_json::Map<String, Value> =
+            serde_json::from_str(arguments).map_err(|e| {
+                EngineError::UnsupportedRequest(format!(
+                    "messages: arguments of tool call '{}' are not a JSON object: {e}",
+                    call.id
+                ))
+            })?;
+        blocks.push(json!({
+            "type": "tool_use",
+            "id": call.id,
+            "name": call.function.name,
+            "input": input,
+        }));
+    }
+    Ok(blocks)
+}
+
+/// The output broke the tool or reply schema, so none of it may be used.
+const SCHEMA_FAILED: &str = "schema_enforcement_failed";
+
+fn schema_failed() -> EngineError {
+    EngineError::InferenceFailed(
+        "upstream anthropic could not produce output that matches the schema".into(),
+    )
 }
 
 fn map_stop_reason(reason: Option<&str>) -> String {
@@ -244,9 +363,18 @@ fn map_stop_reason(reason: Option<&str>) -> String {
         Some("end_turn") => "stop",
         Some("max_tokens") => "length",
         Some("stop_sequence") => "stop",
+        Some("tool_use") => "tool_calls",
+        Some("refusal") => "content_filter",
         _ => "stop",
     }
     .to_string()
+}
+
+fn tool_delta(delta: ToolCallDelta) -> ChatDelta {
+    ChatDelta {
+        tool_calls: Some(vec![delta]),
+        ..Default::default()
+    }
 }
 
 fn from_anthropic_response(
@@ -255,13 +383,22 @@ fn from_anthropic_response(
     request_id: String,
     created: i64,
 ) -> ChatCompletionResponse {
-    let content = resp
-        .content
-        .into_iter()
-        .filter(|c| c.content_type == "text")
-        .map(|c| c.text)
-        .collect::<Vec<_>>()
-        .join("");
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    for block in resp.content {
+        match block.content_type.as_str() {
+            "text" => content.push_str(&block.text),
+            "tool_use" => tool_calls.push(ToolCall {
+                id: block.id,
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: block.name,
+                    arguments: block.input.to_string(),
+                },
+            }),
+            _ => {}
+        }
+    }
 
     let finish_reason = map_stop_reason(resp.stop_reason.as_deref());
 
@@ -275,6 +412,8 @@ fn from_anthropic_response(
             message: ChatMessage {
                 role: "assistant".to_string(),
                 content,
+                tool_calls,
+                ..Default::default()
             },
             finish_reason,
         }],
@@ -292,11 +431,30 @@ impl InferenceBackend for AnthropicBackend {
         Ok(())
     }
 
+    async fn validate(&self, request: &ChatCompletionRequest) -> Result<(), EngineError> {
+        let unsupported = |what: &str| {
+            Err(EngineError::UnsupportedRequest(format!(
+                "{what}: not supported for Anthropic models"
+            )))
+        };
+        if !matches!(
+            request.response_format,
+            None | Some(ResponseFormat::Text)
+        ) {
+            return unsupported("response_format");
+        }
+        let set = |penalty: Option<f32>| penalty.is_some_and(|p| p != 0.0);
+        if set(request.frequency_penalty) || set(request.presence_penalty) {
+            return unsupported("frequency_penalty, presence_penalty");
+        }
+        to_anthropic_request(request, &self.upstream_model, false).map(|_| ())
+    }
+
     async fn chat_completion(
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, EngineError> {
-        let body = to_anthropic_request(&request, &self.upstream_model, false);
+        let body = to_anthropic_request(&request, &self.upstream_model, false)?;
         let response = self
             .client
             .post(self.endpoint())
@@ -327,6 +485,10 @@ impl InferenceBackend for AnthropicBackend {
             EngineError::InferenceFailed(format!("failed to parse anthropic response: {e}"))
         })?;
 
+        if parsed.stop_reason.as_deref() == Some(SCHEMA_FAILED) {
+            return Err(schema_failed());
+        }
+
         let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
         let created = chrono::Utc::now().timestamp();
 
@@ -343,7 +505,7 @@ impl InferenceBackend for AnthropicBackend {
         request: ChatCompletionRequest,
         tx: tokio::sync::mpsc::Sender<ChatCompletionChunk>,
     ) -> Result<(), EngineError> {
-        let body = to_anthropic_request(&request, &self.upstream_model, true);
+        let body = to_anthropic_request(&request, &self.upstream_model, true)?;
         let response = self
             .client
             .post(self.endpoint())
@@ -373,13 +535,24 @@ impl InferenceBackend for AnthropicBackend {
         let request_id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
         let created = chrono::Utc::now().timestamp();
         let mut events = response.bytes_stream().eventsource();
+        let mut input_tokens = 0;
+        let mut finished = false;
+        let mut tool_calls = 0;
+        // Index of the call being streamed, and whether it has arguments yet.
+        let mut open_call: Option<(u32, bool)> = None;
 
         while let Some(event) = events.next().await {
             let event = match event {
                 Ok(e) => e,
-                Err(e) => {
-                    tracing::warn!(error = %e, "anthropic SSE stream error");
+                // The reply is complete, only `message_stop` is missing.
+                Err(e) if finished => {
+                    tracing::warn!(error = %e, "anthropic SSE stream error after the stop reason");
                     break;
+                }
+                Err(e) => {
+                    return Err(EngineError::Network(format!(
+                        "upstream anthropic stream failed: {e}"
+                    )));
                 }
             };
 
@@ -397,81 +570,97 @@ impl InferenceBackend for AnthropicBackend {
                 }
             };
 
-            match parsed {
-                AnthropicStreamEvent::MessageStart { .. } => {
-                    let chunk = ChatCompletionChunk {
-                        id: request_id.clone(),
-                        object: "chat.completion.chunk".to_string(),
-                        created,
-                        model: self.id.clone(),
-                        choices: vec![ChatCompletionChunkChoice {
-                            index: 0,
-                            delta: ChatDelta {
-                                role: Some("assistant".to_string()),
-                                content: None,
-                            },
-                            finish_reason: None,
-                        }],
-                    };
-                    if tx.send(chunk).await.is_err() {
-                        break;
+            let mut finish_reason = None;
+            let mut usage_total = None;
+            let delta = match parsed {
+                AnthropicStreamEvent::MessageStart { message } => {
+                    input_tokens = message["usage"]["input_tokens"].as_u64().unwrap_or(0) as u32;
+                    ChatDelta {
+                        role: Some("assistant".to_string()),
+                        ..Default::default()
                     }
                 }
-                AnthropicStreamEvent::ContentBlockDelta { delta, .. } => {
-                    if delta.text.is_empty() {
+                AnthropicStreamEvent::ContentBlockStart { content_block, .. } => {
+                    if content_block.content_type != "tool_use" {
                         continue;
                     }
-                    let chunk = ChatCompletionChunk {
-                        id: request_id.clone(),
-                        object: "chat.completion.chunk".to_string(),
-                        created,
-                        model: self.id.clone(),
-                        choices: vec![ChatCompletionChunkChoice {
-                            index: 0,
-                            delta: ChatDelta {
-                                role: None,
-                                content: Some(delta.text),
-                            },
-                            finish_reason: None,
-                        }],
-                    };
-                    if tx.send(chunk).await.is_err() {
-                        break;
+                    let index = tool_calls;
+                    tool_calls += 1;
+                    open_call = Some((index, false));
+                    tool_delta(ToolCallDelta::start(
+                        index,
+                        content_block.id,
+                        content_block.name,
+                        String::new(),
+                    ))
+                }
+                AnthropicStreamEvent::ContentBlockDelta { delta, .. } => {
+                    if let Some((index, has_arguments)) = &mut open_call
+                        && !delta.partial_json.is_empty()
+                    {
+                        *has_arguments = true;
+                        tool_delta(ToolCallDelta::arguments(*index, delta.partial_json))
+                    } else if !delta.text.is_empty() {
+                        ChatDelta {
+                            content: Some(delta.text),
+                            ..Default::default()
+                        }
+                    } else {
+                        continue;
                     }
                 }
-                AnthropicStreamEvent::MessageDelta { delta, .. } => {
-                    if let Some(reason) = delta.stop_reason {
-                        let chunk = ChatCompletionChunk {
-                            id: request_id.clone(),
-                            object: "chat.completion.chunk".to_string(),
-                            created,
-                            model: self.id.clone(),
-                            choices: vec![ChatCompletionChunkChoice {
-                                index: 0,
-                                delta: ChatDelta {
-                                    role: None,
-                                    content: None,
-                                },
-                                finish_reason: Some(map_stop_reason(Some(&reason))),
-                            }],
-                        };
-                        if tx.send(chunk).await.is_err() {
-                            break;
-                        }
+                // A call without arguments has no input deltas, but clients
+                // expect the pieces to add up to JSON.
+                AnthropicStreamEvent::ContentBlockStop { .. } => match open_call.take() {
+                    Some((index, false)) => {
+                        tool_delta(ToolCallDelta::arguments(index, "{}".into()))
                     }
+                    _ => continue,
+                },
+                AnthropicStreamEvent::MessageDelta { delta, usage } => {
+                    let Some(reason) = delta.stop_reason else {
+                        continue;
+                    };
+                    if reason == SCHEMA_FAILED {
+                        return Err(schema_failed());
+                    }
+                    finished = true;
+                    finish_reason = Some(map_stop_reason(Some(&reason)));
+                    usage_total = Some(Usage::new(input_tokens, usage.output_tokens));
+                    ChatDelta::default()
                 }
                 AnthropicStreamEvent::Error { error } => {
                     tracing::warn!(error = %error, "anthropic stream error event");
-                    break;
+                    return Err(EngineError::InferenceFailed(
+                        "upstream anthropic reported an error mid-stream".into(),
+                    ));
                 }
-                AnthropicStreamEvent::ContentBlockStart { .. }
-                | AnthropicStreamEvent::ContentBlockStop { .. }
-                | AnthropicStreamEvent::MessageStop
-                | AnthropicStreamEvent::Ping => {}
+                AnthropicStreamEvent::MessageStop | AnthropicStreamEvent::Ping => continue,
+            };
+            let chunk = ChatCompletionChunk {
+                id: request_id.clone(),
+                object: "chat.completion.chunk".to_string(),
+                created,
+                model: self.id.clone(),
+                choices: vec![ChatCompletionChunkChoice {
+                    index: 0,
+                    delta,
+                    finish_reason,
+                }],
+                usage: usage_total,
+            };
+            if tx.send(chunk).await.is_err() {
+                return Ok(());
             }
         }
 
-        Ok(())
+        if finished {
+            Ok(())
+        } else {
+            Err(EngineError::Network(
+                "upstream anthropic stream ended without a stop reason".into(),
+            ))
+        }
     }
 
     fn model_info(&self) -> ModelInfo {
@@ -504,6 +693,7 @@ mod tests {
                 .map(|(role, content)| ChatMessage {
                     role: role.into(),
                     content: content.into(),
+                    ..Default::default()
                 })
                 .collect(),
             stream: false,
@@ -516,13 +706,14 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         }
     }
 
     #[test]
     fn test_to_anthropic_extracts_system() {
         let req = make_req(vec![("system", "You are helpful."), ("user", "Hi")]);
-        let translated = to_anthropic_request(&req, "claude-3-opus", false);
+        let translated = to_anthropic_request(&req, "claude-3-opus", false).unwrap();
         assert_eq!(translated.system.as_deref(), Some("You are helpful."));
         assert_eq!(translated.messages.len(), 1);
         assert_eq!(translated.messages[0].role, "user");
@@ -536,14 +727,14 @@ mod tests {
             ("user", "Hi"),
             ("system", "Second."),
         ]);
-        let translated = to_anthropic_request(&req, "x", false);
+        let translated = to_anthropic_request(&req, "x", false).unwrap();
         assert_eq!(translated.system.as_deref(), Some("First.\n\nSecond."));
     }
 
     #[test]
     fn test_to_anthropic_no_system_means_none() {
         let req = make_req(vec![("user", "Hi"), ("assistant", "Hey")]);
-        let translated = to_anthropic_request(&req, "x", false);
+        let translated = to_anthropic_request(&req, "x", false).unwrap();
         assert!(translated.system.is_none());
         assert_eq!(translated.messages.len(), 2);
     }
@@ -552,7 +743,7 @@ mod tests {
     fn test_to_anthropic_maps_stop_sequences() {
         let mut req = make_req(vec![("user", "Hi")]);
         req.stop = vec!["END".to_string(), "STOP".to_string()];
-        let translated = to_anthropic_request(&req, "x", false);
+        let translated = to_anthropic_request(&req, "x", false).unwrap();
         assert_eq!(
             translated.stop_sequences,
             Some(vec!["END".to_string(), "STOP".to_string()])
@@ -562,7 +753,7 @@ mod tests {
     #[test]
     fn test_to_anthropic_empty_stop_omitted() {
         let req = make_req(vec![("user", "Hi")]);
-        let translated = to_anthropic_request(&req, "x", false);
+        let translated = to_anthropic_request(&req, "x", false).unwrap();
         assert!(translated.stop_sequences.is_none());
     }
 
@@ -570,14 +761,14 @@ mod tests {
     fn test_to_anthropic_passes_max_tokens() {
         let mut req = make_req(vec![("user", "Hi")]);
         req.max_tokens = 8192;
-        let translated = to_anthropic_request(&req, "x", false);
+        let translated = to_anthropic_request(&req, "x", false).unwrap();
         assert_eq!(translated.max_tokens, 8192);
     }
 
     #[test]
     fn test_to_anthropic_serializes_correctly() {
         let req = make_req(vec![("system", "S"), ("user", "U")]);
-        let translated = to_anthropic_request(&req, "claude", false);
+        let translated = to_anthropic_request(&req, "claude", false).unwrap();
         let json = serde_json::to_value(&translated).unwrap();
         assert_eq!(json["model"], "claude");
         assert_eq!(json["system"], "S");
@@ -594,10 +785,12 @@ mod tests {
                 AnthropicContent {
                     content_type: "text".into(),
                     text: "Hello, ".into(),
+                    ..Default::default()
                 },
                 AnthropicContent {
                     content_type: "text".into(),
                     text: "world!".into(),
+                    ..Default::default()
                 },
             ],
             stop_reason: Some("end_turn".into()),
@@ -626,10 +819,12 @@ mod tests {
                 AnthropicContent {
                     content_type: "text".into(),
                     text: "keep".into(),
+                    ..Default::default()
                 },
                 AnthropicContent {
                     content_type: "tool_use".into(),
                     text: "drop".into(),
+                    ..Default::default()
                 },
             ],
             stop_reason: None,

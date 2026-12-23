@@ -47,6 +47,11 @@ pub enum EngineError {
 
     #[error("not implemented: {0}")]
     NotImplemented(String),
+
+    /// The request is well-formed but this backend cannot honor it. The
+    /// message is shown to the client, so it must not carry internals.
+    #[error("{0}")]
+    UnsupportedRequest(String),
 }
 
 pub fn is_retryable(err: &EngineError) -> bool {
@@ -66,6 +71,9 @@ pub fn is_retryable(err: &EngineError) -> bool {
 pub enum ApiError {
     #[error("invalid request: {0}")]
     BadRequest(String),
+    /// The body never reached JSON parsing (too large, wrong content type).
+    #[error("invalid request: {message}")]
+    BodyRejected { status: StatusCode, message: String },
     #[error("{}", format_model_not_found(.requested, .available))]
     ModelNotFound {
         requested: String,
@@ -167,6 +175,7 @@ impl From<EngineError> for ApiError {
                 tracing::error!(detail = %detail, "stub backend method called");
                 ApiError::Internal("internal server error".into())
             }
+            EngineError::UnsupportedRequest(msg) => ApiError::BadRequest(msg),
         }
     }
 }
@@ -180,6 +189,9 @@ impl IntoResponse for ApiError {
                 "bad_request",
                 None,
             ),
+            ApiError::BodyRejected { status, .. } => {
+                (*status, "invalid_request_error", "bad_request", None)
+            }
             ApiError::ModelNotFound { .. } => (
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",

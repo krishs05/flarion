@@ -81,11 +81,13 @@ pub async fn run(args: ChatArgs) -> anyhow::Result<()> {
         messages.push(crate::api::types::ChatMessage {
             role: "system".into(),
             content: sys.clone(),
+            ..Default::default()
         });
     }
     messages.push(crate::api::types::ChatMessage {
         role: "user".into(),
         content: prompt,
+        ..Default::default()
     });
 
     let use_streaming = if args.stream {
@@ -109,6 +111,7 @@ pub async fn run(args: ChatArgs) -> anyhow::Result<()> {
         top_k: None,
         min_p: None,
         repeat_penalty: None,
+        ..Default::default()
     };
 
     if use_streaming {

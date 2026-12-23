@@ -6,7 +6,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::api::types::{
-    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ResponseFormat,
+    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
+    ResponseFormat, StreamOptions, Tool, ToolChoice,
 };
 use crate::config::ModelConfig;
 use crate::engine::backend::{InferenceBackend, ModelInfo};
@@ -18,7 +19,7 @@ const GROQ_DEFAULT_BASE_URL: &str = "https://api.groq.com/openai/v1";
 #[derive(Serialize)]
 struct OpenAIRequest<'a> {
     model: &'a str,
-    messages: Vec<OpenAIMessage<'a>>,
+    messages: &'a [ChatMessage],
     temperature: f32,
     top_p: f32,
     max_tokens: u32,
@@ -29,12 +30,18 @@ struct OpenAIRequest<'a> {
     seed: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<&'a ResponseFormat>,
-}
-
-#[derive(Serialize)]
-struct OpenAIMessage<'a> {
-    role: &'a str,
-    content: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    frequency_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    presence_penalty: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    tools: &'a [Tool],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'a ToolChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parallel_tool_calls: Option<bool>,
 }
 
 pub struct OpenAICompatibleBackend {
@@ -97,16 +104,10 @@ impl OpenAICompatibleBackend {
         request: &'a ChatCompletionRequest,
         stream: bool,
     ) -> OpenAIRequest<'a> {
+        let has_tools = !request.tools.is_empty();
         OpenAIRequest {
             model: &self.upstream_model,
-            messages: request
-                .messages
-                .iter()
-                .map(|m| OpenAIMessage {
-                    role: &m.role,
-                    content: &m.content,
-                })
-                .collect(),
+            messages: &request.messages,
             temperature: request.temperature,
             top_p: request.top_p,
             max_tokens: request.max_tokens,
@@ -118,6 +119,16 @@ impl OpenAICompatibleBackend {
             },
             seed: request.seed,
             response_format: request.response_format.as_ref(),
+            frequency_penalty: request.frequency_penalty,
+            presence_penalty: request.presence_penalty,
+            // Always ask: metrics need the counts even if the client does not.
+            stream_options: stream.then_some(StreamOptions {
+                include_usage: Some(true),
+            }),
+            tools: &request.tools,
+            // OpenAI refuses these two without tools.
+            tool_choice: request.tool_choice.as_ref().filter(|_| has_tools),
+            parallel_tool_calls: request.parallel_tool_calls.filter(|_| has_tools),
         }
     }
 
@@ -161,6 +172,12 @@ impl OpenAICompatibleBackend {
             ))
         }
     }
+}
+
+/// OpenAI-compatible servers report failures inside a stream as
+/// `{"error": ...}`.
+fn is_error_event(data: &str) -> bool {
+    serde_json::from_str::<Value>(data).is_ok_and(|v| v.get("error").is_some())
 }
 
 #[async_trait::async_trait]
@@ -239,12 +256,20 @@ impl InferenceBackend for OpenAICompatibleBackend {
         }
 
         let mut events = response.bytes_stream().eventsource();
+        let mut finished = false;
         while let Some(event) = events.next().await {
             let event = match event {
                 Ok(e) => e,
-                Err(e) => {
-                    tracing::warn!(error = %e, "upstream SSE stream error");
+                // The reply is complete, only the usage may be missing.
+                Err(e) if finished => {
+                    tracing::warn!(error = %e, "upstream SSE stream error after the finish chunk");
                     break;
+                }
+                Err(e) => {
+                    return Err(EngineError::Network(format!(
+                        "upstream {} stream failed: {e}",
+                        self.provider_name
+                    )));
                 }
             };
 
@@ -255,9 +280,16 @@ impl InferenceBackend for OpenAICompatibleBackend {
             match serde_json::from_str::<ChatCompletionChunk>(&event.data) {
                 Ok(mut chunk) => {
                     chunk.model = self.id.clone();
+                    finished |= chunk.choices.iter().any(|c| c.finish_reason.is_some());
                     if tx.send(chunk).await.is_err() {
-                        break;
+                        return Ok(());
                     }
+                }
+                Err(_) if is_error_event(&event.data) => {
+                    return Err(EngineError::InferenceFailed(format!(
+                        "upstream {} reported an error mid-stream",
+                        self.provider_name
+                    )));
                 }
                 Err(e) => {
                     // Never log `event.data` — it may contain prompt echoes
@@ -271,7 +303,14 @@ impl InferenceBackend for OpenAICompatibleBackend {
             }
         }
 
-        Ok(())
+        if finished {
+            Ok(())
+        } else {
+            Err(EngineError::Network(format!(
+                "upstream {} stream ended without a finish reason",
+                self.provider_name
+            )))
+        }
     }
 
     fn model_info(&self) -> ModelInfo {
@@ -438,6 +477,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
@@ -449,12 +489,14 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         let body = serde_json::to_value(backend.build_body(&req, false)).unwrap();
         assert_eq!(body["model"], "gpt-4o");
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "hi");
         assert_eq!(body["stream"], false);
+        assert!(body.get("stream_options").is_none());
         assert!(body.get("stop").is_none(), "empty stop should not be sent");
         assert!(body.get("seed").is_none(), "absent seed should not be sent");
         assert!(
@@ -480,14 +522,17 @@ mod tests {
             stop: vec!["END".into()],
             seed: Some(42),
             response_format: Some(ResponseFormat::JsonObject),
-            top_k: None,
-            min_p: None,
-            repeat_penalty: None,
+            frequency_penalty: Some(0.5),
+            presence_penalty: Some(-0.25),
+            ..Default::default()
         };
         let body = serde_json::to_value(backend.build_body(&req, true)).unwrap();
         assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
         assert_eq!(body["stop"][0], "END");
         assert_eq!(body["seed"], 42);
         assert_eq!(body["response_format"]["type"], "json_object");
+        assert_eq!(body["frequency_penalty"], 0.5);
+        assert_eq!(body["presence_penalty"], -0.25);
     }
 }

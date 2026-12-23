@@ -16,6 +16,8 @@ const MAGIC: &[u8; 4] = b"GGUF";
 const MAX_KV: u64 = 1 << 16;
 const MAX_TENSORS: u64 = 1 << 20;
 const MAX_KEY_BYTES: u64 = 1 << 16;
+const MAX_TEMPLATE_BYTES: u64 = 1 << 20;
+const TEMPLATE_KEY: &str = "tokenizer.chat_template";
 /// Per-layer arrays (`head_count_kv`, ...) are kept; vocab-sized ones are skipped.
 const MAX_KEPT_ARRAY: u64 = 4096;
 const MAX_SHARDS: u32 = 1024;
@@ -48,6 +50,8 @@ pub struct GgufSummary {
     meta: HashMap<String, Meta>,
     vocab_size: u64,
     tensors: Vec<TensorSize>,
+    /// Chat templates by key, the default one under `TEMPLATE_KEY`.
+    templates: HashMap<String, String>,
 }
 
 /// Runtime settings that change how much device memory a model needs.
@@ -97,8 +101,11 @@ impl<R: Read + Seek> Reader<R> {
         Ok(u64::from_le_bytes(self.bytes()?))
     }
     fn string(&mut self) -> Result<String, GgufError> {
+        self.string_up_to(MAX_KEY_BYTES)
+    }
+    fn string_up_to(&mut self, max: u64) -> Result<String, GgufError> {
         let len = self.u64()?;
-        if len > MAX_KEY_BYTES {
+        if len > max {
             return Err(GgufError::Invalid("string too long"));
         }
         let mut buf = vec![0u8; len as usize];
@@ -205,11 +212,16 @@ impl GgufSummary {
         let mut arch = String::new();
         let mut meta = HashMap::new();
         let mut vocab_size = 0u64;
+        let mut templates = HashMap::new();
         let mut alignment = 32u64;
         for _ in 0..n_kv {
             let key = r.string()?;
             match r.u32()? {
                 8 if key == "general.architecture" => arch = r.string()?,
+                8 if key.starts_with(TEMPLATE_KEY) => {
+                    let template = r.string_up_to(MAX_TEMPLATE_BYTES)?;
+                    templates.insert(key, template);
+                }
                 8 => r.skip_string()?,
                 9 => {
                     let ty = r.u32()?;
@@ -285,7 +297,17 @@ impl GgufSummary {
             meta,
             vocab_size,
             tensors,
+            templates,
         })
+    }
+
+    /// The chat template for conversations with tools. Some models ship a
+    /// separate one for them.
+    pub fn tool_template(&self) -> Option<&str> {
+        self.templates
+            .get(&format!("{TEMPLATE_KEY}.tool_use"))
+            .or_else(|| self.templates.get(TEMPLATE_KEY))
+            .map(String::as_str)
     }
 
     fn get(&self, key: &str) -> Option<&Meta> {
@@ -445,6 +467,13 @@ pub(crate) mod tests {
             for _ in 0..n {
                 put_str(&mut self.kv, "x");
             }
+            self.n_kv += 1;
+            self
+        }
+        pub(crate) fn text(mut self, key: &str, v: &str) -> Self {
+            put_str(&mut self.kv, key);
+            self.kv.extend(8u32.to_le_bytes());
+            put_str(&mut self.kv, v);
             self.n_kv += 1;
             self
         }
@@ -668,5 +697,21 @@ pub(crate) mod tests {
             mb(f.compute),
             g.layer_count()
         );
+    }
+
+    #[test]
+    fn keeps_chat_templates_and_prefers_the_one_for_tools() {
+        let parse = |b: Builder| {
+            let (bytes, len) = b.build();
+            GgufSummary::parse(Cursor::new(bytes), len).unwrap()
+        };
+        assert_eq!(parse(Builder::new()).tool_template(), None);
+        let long = "x".repeat(100_000);
+        let one = Builder::new().text(TEMPLATE_KEY, &long);
+        assert_eq!(parse(one).tool_template(), Some(long.as_str()));
+        let two = Builder::new()
+            .text("tokenizer.chat_template.tool_use", "tools")
+            .text(TEMPLATE_KEY, "plain");
+        assert_eq!(parse(two).tool_template(), Some("tools"));
     }
 }

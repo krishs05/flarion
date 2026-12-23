@@ -172,9 +172,11 @@ fn build_token_chunk(id: &str, created: i64, model: &str, text: &str) -> ChatCom
             delta: ChatDelta {
                 role: None,
                 content: Some(text.to_owned()),
+                ..Default::default()
             },
             finish_reason: None,
         }],
+        usage: None,
     }
 }
 
@@ -209,6 +211,7 @@ fn handle_chat<M: ModelAdapter>(
             message: ChatMessage {
                 role: "assistant".into(),
                 content: result.text,
+                ..Default::default()
             },
             finish_reason: result.finish_reason.as_str().to_owned(),
         }],
@@ -248,9 +251,11 @@ fn handle_chat_stream<M: ModelAdapter>(
             delta: ChatDelta {
                 role: Some("assistant".into()),
                 content: None,
+                ..Default::default()
             },
             finish_reason: None,
         }],
+        usage: None,
     };
     if chunks.blocking_send(role_chunk).is_err() {
         return Ok(());
@@ -301,9 +306,11 @@ fn handle_chat_stream<M: ModelAdapter>(
                 delta: ChatDelta {
                     role: None,
                     content: None,
+                    ..Default::default()
                 },
                 finish_reason: Some(result.finish_reason.as_str().to_owned()),
             }],
+            usage: Some(Usage::new(result.prompt_tokens, result.completion_tokens)),
         };
         let _ = chunks.blocking_send(final_chunk);
     }
@@ -460,6 +467,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
@@ -471,6 +479,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::Chat {
@@ -517,6 +526,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "go".into(),
+                ..Default::default()
             }],
             stream: true,
             temperature: 0.7,
@@ -528,6 +538,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::ChatStream {
@@ -545,6 +556,7 @@ mod tests {
                 content.push_str(c);
             }
             if chunk.choices[0].finish_reason.is_some() {
+                assert_eq!(chunk.usage.unwrap().completion_tokens, 2);
                 saw_finish = true;
             }
         }
@@ -589,6 +601,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "go".into(),
+                ..Default::default()
             }],
             stream: true,
             temperature: 0.7,
@@ -600,6 +613,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::ChatStream {
@@ -658,6 +672,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: tag.into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
@@ -669,6 +684,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
 
         let (tx1, rx1) = oneshot::channel();
@@ -730,6 +746,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
@@ -741,6 +758,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::Chat {
@@ -778,6 +796,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
@@ -789,6 +808,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::Chat {
@@ -830,6 +850,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: true,
             temperature: 0.7,
@@ -841,6 +862,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::ChatStream {
@@ -890,6 +912,7 @@ mod tests {
             messages: vec![crate::api::types::ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
@@ -901,6 +924,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         cmd_tx
             .send(WorkerCommand::Chat {

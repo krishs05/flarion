@@ -171,6 +171,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             max_tokens: 16,
             temperature: 0.7,
@@ -182,6 +183,7 @@ mod tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         };
         let err = backend.chat_completion(req).await.unwrap_err();
         assert!(matches!(err, crate::error::EngineError::NotImplemented(_)));

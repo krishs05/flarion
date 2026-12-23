@@ -685,15 +685,16 @@ pub(super) fn build_sampler(
         samplers.push(grammar_sampler);
     }
 
-    if let Some(penalty) = request.repeat_penalty
-        && (penalty - 1.0).abs() > f32::EPSILON
-    {
+    let repeat = request.repeat_penalty.unwrap_or(1.0);
+    let frequency = request.frequency_penalty.unwrap_or(0.0);
+    let presence = request.presence_penalty.unwrap_or(0.0);
+    if (repeat - 1.0).abs() > f32::EPSILON || frequency != 0.0 || presence != 0.0 {
         samplers.push(LlamaSampler::penalties(
             model.vocab().n_tokens(),
             64,
-            penalty,
-            0.0,
-            0.0,
+            repeat,
+            frequency,
+            presence,
         ));
     }
 
@@ -1454,7 +1455,7 @@ impl ModelAdapter for LlamaAdapter {
             return Ok(GenerationResult::canceled());
         }
         let state = self.state.as_mut().expect("ensured above");
-        let tokens = state.formatter.prompt_tokens(&state.model, &request.messages)?;
+        let tokens = state.formatter.prompt_tokens(&state.model, request)?;
         let context_size = config.context_size as usize;
         if tokens.len() > context_size {
             return Err(EngineError::ContextLengthExceeded {
@@ -1987,9 +1988,11 @@ fn batch_token_chunk(id: &str, created: i64, model: &str, text: &str) -> ChatCom
             delta: ChatDelta {
                 role: None,
                 content: Some(text.to_owned()),
+                ..Default::default()
             },
             finish_reason: None,
         }],
+        usage: None,
     }
 }
 
@@ -2234,6 +2237,7 @@ impl BatchSlot {
                         message: ChatMessage {
                             role: "assistant".into(),
                             content: req.text.into_string(),
+                            ..Default::default()
                         },
                         finish_reason: reason.as_str().to_owned(),
                     }],
@@ -2262,9 +2266,11 @@ impl BatchSlot {
                             delta: ChatDelta {
                                 role: None,
                                 content: None,
+                                ..Default::default()
                             },
                             finish_reason: Some(reason.as_str().to_owned()),
                         }],
+                        usage: Some(Usage::new(req.prompt_tokens, req.completion_tokens)),
                     });
                     self.phase = SlotPhase::Finishing { chunks, done };
                     self.drain_outbox();
@@ -2332,7 +2338,7 @@ fn admit_batch_command(
         }
     };
 
-    let tokens = match formatter.prompt_tokens(model, &request.messages) {
+    let tokens = match formatter.prompt_tokens(model, &request) {
         Ok(t) => t,
         Err(e) => {
             fail_early(e, unary_ack, stream_pair);
@@ -2369,6 +2375,7 @@ fn admit_batch_command(
                     message: ChatMessage {
                         role: "assistant".into(),
                         content: String::new(),
+                        ..Default::default()
                     },
                     finish_reason: FinishReason::Length.as_str().to_owned(),
                 }],
@@ -2389,9 +2396,11 @@ fn admit_batch_command(
                     delta: ChatDelta {
                         role: None,
                         content: None,
+                        ..Default::default()
                     },
                     finish_reason: Some(FinishReason::Length.as_str().to_owned()),
                 }],
+                usage: Some(Usage::new(prompt_len as u32, 0)),
             });
             let _ = done.send(Ok(()));
         }
@@ -2489,9 +2498,11 @@ fn admit_batch_command(
                 delta: ChatDelta {
                     role: Some("assistant".into()),
                     content: None,
+                    ..Default::default()
                 },
                 finish_reason: None,
             }],
+            usage: None,
         });
         SlotResponder::Stream {
             id,
@@ -2853,6 +2864,7 @@ mod scripted_adapter_tests {
             messages: vec![ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
             stream: false,
             temperature: 0.7,
@@ -2864,6 +2876,7 @@ mod scripted_adapter_tests {
             top_k: None,
             min_p: None,
             repeat_penalty: None,
+            ..Default::default()
         }
     }
 

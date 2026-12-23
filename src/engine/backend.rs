@@ -14,6 +14,14 @@ pub struct ModelInfo {
 #[async_trait::async_trait]
 pub trait InferenceBackend: Send + Sync {
     async fn load(&self) -> Result<(), EngineError>;
+
+    /// Reject a request this backend cannot honor, before any work starts.
+    /// Streaming responses send their status line first, so this is the only
+    /// point where such a request can still get a 400.
+    async fn validate(&self, _request: &ChatCompletionRequest) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     async fn chat_completion(
         &self,
         request: ChatCompletionRequest,
