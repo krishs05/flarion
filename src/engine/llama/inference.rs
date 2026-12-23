@@ -2,8 +2,8 @@ use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
 use std::ops::ControlFlow;
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::error::TrySendError;
 use tracing::{debug, error, info, warn};
@@ -25,7 +25,9 @@ use crate::api::types::{
 use crate::config::{FlashAttnMode, KvCacheQuant, ModelConfig, RopeScalingMode};
 use crate::error::EngineError;
 
-use super::protocol::WorkerCommand;
+use super::protocol::{InFlightGuard, WorkerCommand};
+use super::reply_text::ReplyText;
+use super::suspend::{CarrySlot, Carried, FileId, LoadArgs, LocalLimits, SavedSeq, SuspendGate, Wake};
 use super::template::PromptFormatter;
 
 const DEFAULT_BATCH_SIZE: usize = 2048;
@@ -33,8 +35,8 @@ const DEFAULT_UBATCH_SIZE: u32 = 512;
 const DEFAULT_PREFIX_CACHE_SLOTS: usize = 4;
 /// Minimum active sequence length worth snapshotting into the in-RAM LRU cache.
 const MIN_SNAPSHOT_TOKENS: usize = 32;
-/// Safety cap on a single KV snapshot buffer (256 MiB) to avoid unbounded RAM use.
-const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+/// Attempts to load a suspended model again before its reply fails.
+const RELOAD_ATTEMPTS: u32 = 3;
 /// Primary n-gram length for lossless prompt-lookup speculative decoding.
 const SPEC_NGRAM_PRIMARY: usize = 4;
 /// Shorter fallback n-gram length when no primary match exists.
@@ -83,18 +85,12 @@ pub(super) fn rope_scaling_to_llama(mode: RopeScalingMode) -> RopeScalingType {
     }
 }
 
-/// Cached in-RAM KV snapshot for a single token sequence.
-pub(super) struct PrefixSnapshot {
-    pub(super) tokens: Vec<LlamaToken>,
-    pub(super) data: Vec<u8>,
-}
-
 /// Bounded LRU of in-RAM KV sequence snapshots so alternating multi-turn or
 /// shared-system-prompt clients don't constantly evict each other from `seq 0`.
 /// Front = least-recently-used, back = most-recently-used.
 pub(super) struct PrefixCache {
     max_slots: usize,
-    entries: VecDeque<PrefixSnapshot>,
+    entries: VecDeque<SavedSeq>,
 }
 
 impl PrefixCache {
@@ -131,14 +127,14 @@ impl PrefixCache {
         best
     }
 
-    pub(super) fn take(&mut self, idx: usize) -> Option<PrefixSnapshot> {
+    pub(super) fn take(&mut self, idx: usize) -> Option<SavedSeq> {
         self.entries.remove(idx)
     }
 
     /// Insert (or replace if an existing entry has the exact same tokens or is a
     /// strict prefix of the new snapshot). Returns `true` if an older LRU entry
     /// was evicted to stay within `max_slots`.
-    pub(super) fn insert(&mut self, snapshot: PrefixSnapshot) -> bool {
+    pub(super) fn insert(&mut self, snapshot: SavedSeq) -> bool {
         if self.max_slots == 0 || snapshot.tokens.len() < MIN_SNAPSHOT_TOKENS {
             return false;
         }
@@ -162,6 +158,15 @@ impl PrefixCache {
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+    }
+
+    /// Drop the least recently used snapshot. `false` when there is none.
+    fn drop_oldest(&mut self) -> bool {
+        self.entries.pop_front().is_some()
+    }
+
+    fn drain(&mut self) -> impl Iterator<Item = SavedSeq> + '_ {
+        self.entries.drain(..)
     }
 }
 
@@ -657,6 +662,15 @@ pub(super) fn resolve_grammar_gbnf(
     }
 }
 
+/// Whether `build_sampler` adds a grammar. Grammar samplers point into the
+/// model's vocabulary, so such a reply cannot outlive the loaded model.
+fn uses_grammar(request: &ChatCompletionRequest) -> bool {
+    !matches!(
+        request.response_format,
+        None | Some(ResponseFormat::Text)
+    )
+}
+
 pub(super) fn build_sampler(
     model: &LlamaModel,
     request: &ChatCompletionRequest,
@@ -705,7 +719,10 @@ pub(super) fn build_sampler(
         samplers.push(LlamaSampler::min_p(min_p, 1));
     }
 
-    let seed = request.seed.or(config_seed).unwrap_or(0);
+    let seed = request
+        .seed
+        .or(config_seed)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().as_u128() as u32);
     samplers.push(LlamaSampler::temp(request.temperature));
     samplers.push(LlamaSampler::dist(seed));
 
@@ -720,22 +737,12 @@ pub(super) fn unix_timestamp() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Return the first stop sequence from `stop_sequences` that `text` ends with.
-pub(super) fn check_stop_sequences<'a>(
-    text: &str,
-    stop_sequences: &'a [String],
-) -> Option<&'a str> {
-    for stop in stop_sequences {
-        if text.ends_with(stop.as_str()) {
-            return Some(stop.as_str());
-        }
-    }
-    None
-}
-
 /// Event emitted by `ModelAdapter::generate` to its callback.
 pub(super) enum GenerationEvent<'a> {
     Token { text: &'a str },
+    /// No new text yet (reading the prompt, or suspended). Lets the callback
+    /// end a run whose client is gone.
+    Waiting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -762,6 +769,18 @@ pub(super) struct GenerationResult {
     pub(super) canceled: bool,
 }
 
+impl GenerationResult {
+    fn canceled() -> Self {
+        Self {
+            text: String::new(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            finish_reason: FinishReason::Length,
+            canceled: true,
+        }
+    }
+}
+
 /// Abstraction over the llama-cpp-2 calls the worker makes; swapped for
 /// `ScriptedAdapter` in tests. Implementations live exclusively on the worker
 /// OS thread and do not need to be `Send`.
@@ -785,6 +804,9 @@ pub(super) trait ModelAdapter: 'static {
         on_event: &mut dyn FnMut(GenerationEvent<'_>) -> ControlFlow<()>,
     ) -> Result<GenerationResult, EngineError>;
 
+    /// The worker is about to exit and free the model.
+    fn unloading(&mut self) {}
+
     /// Opt-in multi-slot continuous batching loop. Returns `Ok(true)` if the
     /// adapter ran the batched scheduler until shutdown/disconnect, or
     /// `Ok(false)` to fall back to the single-slot FIFO loop.
@@ -797,9 +819,6 @@ pub(super) trait ModelAdapter: 'static {
     }
 }
 
-/// llama.cpp allows only one `llama_backend_init` per process; each worker
-/// thread used to call `LlamaCppBackend::init()`, which failed for the second
-/// local model (`BackendAlreadyInitialized`).
 /// Decode one token into `out`, holding back incomplete UTF-8 in `decoder`.
 fn decode_piece(
     model: &LlamaModel,
@@ -817,6 +836,9 @@ fn decode_piece(
     let _ = decoder.decode_to_string(bytes, out, false);
 }
 
+/// llama.cpp allows only one `llama_backend_init` per process; each worker
+/// thread used to call `LlamaCppBackend::init()`, which failed for the second
+/// local model (`BackendAlreadyInitialized`).
 static LLAMA_CPP_BACKEND: Mutex<Option<&'static LlamaCppBackend>> = Mutex::new(None);
 
 fn llama_cpp_backend() -> Result<&'static LlamaCppBackend, EngineError> {
@@ -856,35 +878,180 @@ struct LlamaState {
 }
 
 impl LlamaState {
+    /// Bring sequence 0 to the longest already computed prefix of `tokens`,
+    /// from the live cache or a snapshot. Returns its length.
+    fn reuse_prefix(
+        &mut self,
+        tokens: &[LlamaToken],
+        config: &ModelConfig,
+        limits: &LocalLimits,
+    ) -> usize {
+        let active_prefix = reusable_prefix_len(&self.cached_tokens, tokens);
+        let mut prefix_len = active_prefix;
+        let mut evicted = false;
+        let mut restored_from_lru = false;
+
+        if let Some((slot_idx, snap_prefix)) =
+            self.prefix_cache.find_best_match(tokens, active_prefix)
+            && let Some(best_snap) = self.prefix_cache.take(slot_idx)
+        {
+            // Save the outgoing active sequence before overwriting seq 0.
+            if let Some(outgoing) = self.snapshot_active_seq(limits) {
+                evicted |= self.prefix_cache.insert(outgoing);
+            }
+            if self.restore_snapshot(best_snap) {
+                prefix_len = snap_prefix;
+                restored_from_lru = true;
+            } else {
+                prefix_len = 0;
+            }
+        } else if self.cached_tokens.len() - active_prefix >= 16 {
+            // Snapshot the outgoing active prefix before truncating/clearing it
+            // so a subsequent interleaved request can restore it cheaply.
+            if let Some(outgoing) = self.snapshot_active_seq(limits) {
+                evicted |= self.prefix_cache.insert(outgoing);
+            }
+        }
+
+        if prefix_len == 0 {
+            if !self.cached_tokens.is_empty() {
+                self.reset_kv_cache();
+            }
+        } else if prefix_len < self.cached_tokens.len() {
+            match self
+                .ctx
+                .clear_kv_cache_seq(Some(0), Some(prefix_len as u32), None)
+            {
+                Ok(true) => self.cached_tokens.truncate(prefix_len),
+                Ok(false) | Err(_) => {
+                    debug!("partial KV cache eviction unsupported; clearing full cache");
+                    self.reset_kv_cache();
+                    prefix_len = 0;
+                }
+            }
+        }
+
+        let prefill_tokens = tokens.len() - prefix_len;
+        crate::metrics::record_kv_cache_lookup(&config.id, prefix_len, prefill_tokens, evicted);
+        debug!(
+            model_id = %config.id,
+            prompt_tokens = tokens.len(),
+            cache_hit_tokens = prefix_len,
+            prefill_tokens,
+            restored_from_lru,
+            "prompt KV cache lookup"
+        );
+        prefix_len
+    }
+
+    /// Decode `tokens[from..]` into sequence 0, leaving logits for the last
+    /// one. Goes one micro-batch at a time, which costs nothing (llama.cpp
+    /// splits larger batches the same way) and lets a vanished client stop it:
+    /// then it returns `false` and keeps what was read for a retry.
+    fn prefill(
+        &mut self,
+        tokens: &[LlamaToken],
+        from: usize,
+        client_gone: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, EngineError> {
+        let step = self.batch_capacity.min(self.ctx.n_ubatch() as usize).max(1);
+        let mut start = from;
+        while start < tokens.len() {
+            if start > from && client_gone() {
+                return Ok(false);
+            }
+            let end = (start + step).min(tokens.len());
+            self.batch.clear();
+            let mut result = Ok(());
+            for (i, &token) in tokens[start..end].iter().enumerate() {
+                let pos = start + i;
+                result = self
+                    .batch
+                    .add(token, pos as i32, &[0], pos + 1 == tokens.len())
+                    .map_err(|e| format!("failed to add prompt token to batch: {e}"));
+                if result.is_err() {
+                    break;
+                }
+            }
+            let result = result.and_then(|()| {
+                self.ctx
+                    .decode(&mut self.batch)
+                    .map_err(|e| format!("prompt decode failed: {e}"))
+            });
+            if let Err(e) = result {
+                self.reset_kv_cache();
+                self.prefix_cache.clear();
+                return Err(EngineError::InferenceFailed(e));
+            }
+            self.cached_tokens.extend_from_slice(&tokens[start..end]);
+            start = end;
+        }
+        Ok(true)
+    }
+
     fn reset_kv_cache(&mut self) {
         self.ctx.clear_kv_cache();
         self.cached_tokens.clear();
     }
 
-    fn snapshot_active_seq(&self) -> Option<PrefixSnapshot> {
-        if self.prefix_cache.max_slots() == 0 || self.cached_tokens.len() < MIN_SNAPSHOT_TOKENS {
-            return None;
-        }
+    /// Copy one sequence to RAM. `None` if it is too short to be worth it or
+    /// does not fit the budget even after dropping older snapshots.
+    fn save_seq(
+        ctx: &LlamaContext<'_>,
+        seq: i32,
+        tokens: &[LlamaToken],
+        limits: &LocalLimits,
+        mut make_room: impl FnMut() -> bool,
+    ) -> Option<SavedSeq> {
         let flags = LlamaStateSeqFlags::empty();
-        let size = self.ctx.state_seq_get_size_ext(0, flags);
-        if size == 0 || size > MAX_SNAPSHOT_BYTES {
+        let size = ctx.state_seq_get_size_ext(seq, flags);
+        if size == 0 || tokens.is_empty() {
             return None;
         }
+        let permit = loop {
+            match limits.saved_state.reserve(size) {
+                Some(permit) => break permit,
+                None if make_room() => {}
+                None => {
+                    crate::metrics::record_saved_state_skipped();
+                    debug!(
+                        size_mb = size / (1024 * 1024),
+                        tokens = tokens.len(),
+                        "conversation not kept in RAM: saved_state_max_mb reached"
+                    );
+                    return None;
+                }
+            }
+        };
         let mut data = vec![0u8; size];
         // SAFETY: `data` has exact capacity `size` returned by `state_seq_get_size_ext`
-        // with no intervening KV mutations on `self.ctx`.
-        let written = unsafe { self.ctx.state_seq_get_data_ext(data.as_mut_ptr(), 0, flags) };
+        // with no intervening KV mutations on `ctx`.
+        let written = unsafe { ctx.state_seq_get_data_ext(data.as_mut_ptr(), seq, flags) };
         if written == 0 || written > size {
             return None;
         }
         data.truncate(written);
-        Some(PrefixSnapshot {
-            tokens: self.cached_tokens.clone(),
+        Some(SavedSeq {
+            tokens: tokens.to_vec(),
             data,
+            _permit: Some(permit),
         })
     }
 
-    fn restore_snapshot(&mut self, snap: PrefixSnapshot) -> bool {
+    fn snapshot_active_seq(&mut self, limits: &LocalLimits) -> Option<SavedSeq> {
+        if self.prefix_cache.max_slots() == 0 || self.cached_tokens.len() < MIN_SNAPSHOT_TOKENS {
+            return None;
+        }
+        let Self {
+            ctx,
+            cached_tokens,
+            prefix_cache,
+            ..
+        } = self;
+        Self::save_seq(ctx, 0, cached_tokens, limits, || prefix_cache.drop_oldest())
+    }
+
+    fn restore_snapshot(&mut self, snap: SavedSeq) -> bool {
         let flags = LlamaStateSeqFlags::empty();
         self.ctx.clear_kv_cache();
         // SAFETY: `snap.data` was produced by `state_seq_get_data_ext` for this
@@ -900,9 +1067,157 @@ impl LlamaState {
     }
 }
 
-#[derive(Default)]
 pub(super) struct LlamaAdapter {
     state: Option<LlamaState>,
+    limits: LocalLimits,
+    gate: Arc<SuspendGate>,
+    /// Conversations handed from an unloaded model to its next load.
+    carry: CarrySlot,
+    placement: Option<LoadArgs>,
+    file: Option<FileId>,
+}
+
+impl Drop for LlamaAdapter {
+    fn drop(&mut self) {
+        self.state = None;
+        self.gate.close();
+    }
+}
+
+impl LlamaAdapter {
+    pub(super) fn new(limits: LocalLimits, gate: Arc<SuspendGate>, carry: CarrySlot) -> Self {
+        Self {
+            state: None,
+            limits,
+            gate,
+            carry,
+            placement: None,
+            file: None,
+        }
+    }
+
+    /// Leave conversations in `carry` for the next load of this model.
+    fn stash(&mut self, include_active: bool) {
+        let Some(state) = &mut self.state else { return };
+        if self.gate.is_closed() {
+            return; // The process is shutting down: nobody will load again.
+        }
+        if include_active && let Some(active) = state.snapshot_active_seq(&self.limits) {
+            state.prefix_cache.insert(active);
+        }
+        let carried = Carried {
+            file: self.file,
+            seqs: state.prefix_cache.drain().collect(),
+            ngram_pool: std::mem::replace(&mut state.ngram_pool, NgramPool::new(0)),
+        };
+        *self.carry.lock().unwrap_or_else(PoisonError::into_inner) = Some(carried);
+    }
+
+    /// A suspended worker whose client left still has no model. Wait for the
+    /// scheduler to return the memory before the next request runs.
+    fn ensure_loaded(
+        &mut self,
+        config: &ModelConfig,
+        client_gone: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, EngineError> {
+        if self.state.is_some() {
+            return Ok(true);
+        }
+        let args = if self.gate.is_suspended() {
+            match self.gate.wait_for_resume(client_gone) {
+                Wake::Resume(args) => args,
+                Wake::ClientGone => return Ok(false),
+                Wake::Closed => return Err(EngineError::BackendDraining),
+            }
+        } else {
+            // The memory is ours, but an earlier reload failed.
+            self.placement
+                .clone()
+                .ok_or_else(|| EngineError::InferenceFailed("model not loaded".into()))?
+        };
+        self.placement = Some(args.clone());
+        let mut attempt = 1;
+        loop {
+            match self.load(config, args.main_gpu, &args.devices, args.split_mode) {
+                Ok(()) => return Ok(true),
+                Err(e) if attempt == RELOAD_ATTEMPTS => return Err(e),
+                Err(e) => warn!(model_id = %config.id, error = %e, attempt, "reload failed; retrying"),
+            }
+            attempt += 1;
+        }
+    }
+
+    /// Give the memory to another model and continue once it is back.
+    /// Returns `false` if the client left in the meantime.
+    fn suspend_reply(
+        &mut self,
+        config: &ModelConfig,
+        client_gone: &mut dyn FnMut() -> bool,
+    ) -> Result<bool, EngineError> {
+        let state = self.state.as_mut().expect("a running reply has a model");
+        let started = Instant::now();
+        let LlamaState {
+            ctx,
+            cached_tokens,
+            prefix_cache,
+            ..
+        } = &mut *state;
+        let Some(saved) =
+            LlamaState::save_seq(ctx, 0, cached_tokens, &self.limits, || prefix_cache.drop_oldest())
+        else {
+            // Too large to keep: this reply runs to its end.
+            self.gate.leave_reply();
+            crate::metrics::record_suspend(&config.id, "refused");
+            return Ok(true);
+        };
+        let file = self.file;
+        self.stash(false);
+        self.state = None;
+        self.gate.confirm_suspended();
+        info!(
+            model_id = %config.id,
+            tokens = saved.tokens.len(),
+            saved_mb = saved.data.len() / (1024 * 1024),
+            save_ms = started.elapsed().as_millis() as u64,
+            "reply suspended"
+        );
+
+        if !self.ensure_loaded(config, client_gone)? {
+            crate::metrics::record_suspend(&config.id, "client_gone");
+            let mut carry = self.carry.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(carried) = carry.as_mut() {
+                carried.seqs.push(saved);
+            }
+            return Ok(false);
+        }
+        if self.file != file {
+            crate::metrics::record_suspend(&config.id, "failed");
+            return Err(EngineError::InferenceFailed(
+                "the model file changed while the reply was suspended".into(),
+            ));
+        }
+        let state = self.state.as_mut().expect("just loaded");
+        let tokens = saved.tokens.clone();
+        let outcome = if state.restore_snapshot(saved) {
+            "resumed"
+        } else {
+            warn!(model_id = %config.id, "saved state was rejected; reading the conversation again");
+            if !state.prefill(&tokens, 0, client_gone)? {
+                return Ok(false);
+            }
+            "recomputed"
+        };
+        crate::metrics::record_suspend(&config.id, outcome);
+        crate::metrics::record_suspended_seconds(started.elapsed().as_secs_f64());
+        info!(
+            model_id = %config.id,
+            outcome,
+            paused_ms = started.elapsed().as_millis() as u64,
+            "reply continues"
+        );
+        self.gate.enter_reply();
+        Ok(true)
+    }
 }
 
 impl ModelAdapter for LlamaAdapter {
@@ -926,6 +1241,7 @@ impl ModelAdapter for LlamaAdapter {
         );
 
         let backend = llama_cpp_backend()?;
+        let file = FileId::of(path);
 
         let mut params = LlamaModelParams::default()
             .with_n_gpu_layers(config.gpu_layers)
@@ -1088,11 +1404,36 @@ impl ModelAdapter for LlamaAdapter {
             "model loaded successfully"
         );
 
+        let mut prefix_cache = PrefixCache::new(prefix_cache_slots);
+        let mut ngram_pool = NgramPool::new(ngram_pool_cap);
+        let mut carry = self.carry.lock().unwrap_or_else(PoisonError::into_inner);
+        if carry.as_ref().is_some_and(|c| c.file.is_some() && c.file == file)
+            // The batching loop puts conversations back into its slots itself.
+            && n_slots == 1
+            && let Some(carried) = carry.take()
+        {
+            info!(model_id = %config.id, conversations = carried.seqs.len(), "kept from last load");
+            for seq in carried.seqs {
+                prefix_cache.insert(seq);
+            }
+            ngram_pool = carried.ngram_pool;
+        } else if carry.as_ref().is_some_and(|c| c.file != file) {
+            *carry = None;
+        }
+        drop(carry);
+        self.file = file;
+        self.placement = Some(LoadArgs {
+            main_gpu,
+            devices: devices.to_vec(),
+            split_mode,
+        });
+        self.gate.mark_resident();
+
         self.state = Some(LlamaState {
             ctx,
             cached_tokens: Vec::new(),
-            prefix_cache: PrefixCache::new(prefix_cache_slots),
-            ngram_pool: NgramPool::new(ngram_pool_cap),
+            prefix_cache,
+            ngram_pool,
             formatter,
             batch,
             batch_capacity,
@@ -1109,359 +1450,84 @@ impl ModelAdapter for LlamaAdapter {
         config: &ModelConfig,
         on_event: &mut dyn FnMut(GenerationEvent<'_>) -> ControlFlow<()>,
     ) -> Result<GenerationResult, EngineError> {
-        let state = self
-            .state
-            .as_mut()
-            .ok_or_else(|| EngineError::InferenceFailed("model not loaded".into()))?;
-
+        if !self.ensure_loaded(config, &mut || on_event(GenerationEvent::Waiting).is_break())? {
+            return Ok(GenerationResult::canceled());
+        }
+        let state = self.state.as_mut().expect("ensured above");
         let tokens = state.formatter.prompt_tokens(&state.model, &request.messages)?;
-        let prompt_len = tokens.len();
-        let prompt_token_count = prompt_len as u32;
         let context_size = config.context_size as usize;
-        if prompt_len > context_size {
+        if tokens.len() > context_size {
             return Err(EngineError::ContextLengthExceeded {
-                requested: prompt_len,
+                requested: tokens.len(),
                 max: context_size,
             });
         }
 
-        // 1. Check active seq 0 prefix match AND any saved LRU snapshots.
-        let active_prefix = reusable_prefix_len(&state.cached_tokens, &tokens);
-        let mut prefix_len = active_prefix;
-        let mut evicted = false;
-        let mut restored_from_lru = false;
-
-        if let Some((slot_idx, snap_prefix)) =
-            state.prefix_cache.find_best_match(&tokens, active_prefix)
-            && let Some(best_snap) = state.prefix_cache.take(slot_idx)
-        {
-            // Save the outgoing active sequence before overwriting seq 0.
-            if let Some(outgoing) = state.snapshot_active_seq() {
-                evicted |= state.prefix_cache.insert(outgoing);
-            }
-            if state.restore_snapshot(best_snap) {
-                prefix_len = snap_prefix;
-                restored_from_lru = true;
-            } else {
-                prefix_len = 0;
-            }
-        } else if active_prefix < state.cached_tokens.len()
-            && state.cached_tokens.len().saturating_sub(active_prefix) >= 16
-        {
-            // Snapshot the outgoing active prefix before truncating/clearing it
-            // so a subsequent interleaved request can restore it cheaply.
-            if let Some(outgoing) = state.snapshot_active_seq() {
-                evicted |= state.prefix_cache.insert(outgoing);
-            }
-        }
-
-        if prefix_len == 0 {
-            if !state.cached_tokens.is_empty() {
-                state.reset_kv_cache();
-            }
-        } else if prefix_len < state.cached_tokens.len() {
-            match state
-                .ctx
-                .clear_kv_cache_seq(Some(0), Some(prefix_len as u32), None)
-            {
-                Ok(true) => {
-                    state.cached_tokens.truncate(prefix_len);
-                }
-                Ok(false) | Err(_) => {
-                    debug!("partial KV cache eviction unsupported; clearing full cache");
-                    state.reset_kv_cache();
-                    prefix_len = 0;
-                }
-            }
-        }
-
-        let prefill_tokens = prompt_len - prefix_len;
-        crate::metrics::record_kv_cache_lookup(&config.id, prefix_len, prefill_tokens, evicted);
-        debug!(
-            model_id = %config.id,
-            prompt_tokens = prompt_len,
-            cache_hit_tokens = prefix_len,
-            prefill_tokens,
-            restored_from_lru,
-            "prompt KV cache lookup"
-        );
-
-        let suffix = &tokens[prefix_len..];
-        let step = state.batch_capacity.max(1);
-        for start in (0..suffix.len()).step_by(step) {
-            let end = (start + step).min(suffix.len());
-            let chunk = &suffix[start..end];
-            let is_last_chunk = end == suffix.len();
-            let last_tok_idx = chunk.len() - 1;
-
-            state.batch.clear();
-            for (i, &tok) in chunk.iter().enumerate() {
-                let want_logits = is_last_chunk && i == last_tok_idx;
-                if let Err(e) = state
-                    .batch
-                    .add(tok, (prefix_len + start + i) as i32, &[0], want_logits)
-                {
-                    state.reset_kv_cache();
-                    state.prefix_cache.clear();
-                    return Err(EngineError::InferenceFailed(format!(
-                        "failed to add prompt token to batch: {e}"
-                    )));
-                }
-            }
-
-            if let Err(e) = state.ctx.decode(&mut state.batch) {
-                state.reset_kv_cache();
-                state.prefix_cache.clear();
-                return Err(EngineError::InferenceFailed(format!(
-                    "prompt decode failed: {e}"
-                )));
-            }
-        }
-
-        let max_tokens = request.max_tokens as usize;
-        // Pre-reserve cached_tokens for both the newly prefilled suffix and expected decode steps.
-        state
-            .cached_tokens
-            .reserve(suffix.len() + max_tokens.min(context_size.saturating_sub(prompt_len)));
-        // Sync cached token history with the exact tokens now resident in seq 0.
-        state.cached_tokens.extend_from_slice(suffix);
-
-        if max_tokens == 0 {
+        let prefix_len = state.reuse_prefix(&tokens, config, &self.limits);
+        let read_all = state.prefill(&tokens, prefix_len, &mut || {
+            on_event(GenerationEvent::Waiting).is_break()
+        })?;
+        if !read_all {
             return Ok(GenerationResult {
-                text: String::new(),
-                prompt_tokens: prompt_token_count,
-                completion_tokens: 0,
-                finish_reason: FinishReason::Length,
-                canceled: false,
+                prompt_tokens: tokens.len() as u32,
+                ..GenerationResult::canceled()
             });
         }
 
-        let mut sampler = build_sampler(&state.model, request, config.seed)?;
-        let mut spec = Speculator::for_model(config);
-
-        let LlamaState {
-            ctx,
-            cached_tokens,
-            ngram_pool,
-            batch,
-            batch_capacity,
-            piece_bytes,
-            piece_buf,
-            model,
-            ..
-        } = state;
-        let batch_cap = *batch_capacity;
-
-        let mut emitter = TokenEmitter {
-            model,
-            piece_bytes,
-            piece_buf,
+        let mut reply = Reply {
+            prompt_len: tokens.len(),
+            context_size,
+            max_tokens: request.max_tokens as usize,
+            stops: &request.stop,
+            sampler: build_sampler(&state.model, request, config.seed)?,
+            spec: Speculator::for_model(config),
             decoder: encoding_rs::UTF_8.new_decoder(),
-            generated_text: String::with_capacity(max_tokens.min(256).saturating_mul(4)),
-            stop_sequences: &request.stop,
+            text: ReplyText::default(),
             completion_tokens: 0,
-            on_event,
+            pending_token: LlamaToken(0),
+            finish: None,
         };
-        let mut finish_reason = FinishReason::Length;
-        let mut canceled = false;
+        // Expected growth, so the token loop does not reallocate.
+        state.cached_tokens.reserve(
+            reply
+                .max_tokens
+                .min(context_size.saturating_sub(tokens.len())),
+        );
 
-        // Sample the first token from the logits already computed by prefill.
-        // Note: `LlamaSampler::sample` already calls `llama_sampler_accept` internally;
-        // calling `sampler.accept(token)` again would double-advance stateful samplers
-        // (grammar / penalties).
-        let mut pending_token = sampler.sample(ctx, -1);
-        match emitter.emit(pending_token) {
-            EmitOutcome::Continue => {}
-            EmitOutcome::Stop(reason) => {
-                finish_reason = reason;
-                return Ok(GenerationResult {
-                    text: emitter.generated_text,
-                    prompt_tokens: prompt_token_count,
-                    completion_tokens: emitter.completion_tokens,
-                    finish_reason,
-                    canceled,
-                });
-            }
-            EmitOutcome::Canceled => {
-                canceled = true;
-                return Ok(GenerationResult {
-                    text: emitter.generated_text,
-                    prompt_tokens: prompt_token_count,
-                    completion_tokens: emitter.completion_tokens,
-                    finish_reason,
-                    canceled,
-                });
-            }
+        if reply.max_tokens == 0 {
+            reply.finish = Some(Finish::Reason(FinishReason::Length));
+        } else {
+            // The prefill left the logits for the first token.
+            // Note: `LlamaSampler::sample` already calls `llama_sampler_accept`
+            // internally; calling `sampler.accept(token)` again would advance
+            // stateful samplers (grammar, penalties) twice.
+            let first = reply.sampler.sample(&state.ctx, -1);
+            reply.emit(first, state, on_event);
         }
 
-        while (emitter.completion_tokens as usize) < max_tokens {
-            let pos = cached_tokens.len();
-            if pos >= context_size {
-                finish_reason = FinishReason::Length;
-                break;
-            }
-
-            let remaining = max_tokens - emitter.completion_tokens as usize;
-            if let Some(spec) = &mut spec {
-                let limit = choose_speculative_draft_cap(
-                    usize::MAX,
-                    remaining,
-                    pos,
-                    context_size,
-                    batch_cap,
-                );
-                spec.propose(cached_tokens, pending_token, ngram_pool, limit);
-            }
-            let draft: &[LlamaToken] = spec.as_ref().map_or(&[], |s| &s.draft);
-
-            batch.clear();
-            if let Err(e) = batch.add(pending_token, pos as i32, &[0], true) {
-                ctx.clear_kv_cache();
-                cached_tokens.clear();
-                return Err(EngineError::InferenceFailed(format!(
-                    "failed to add token to batch: {e}"
-                )));
-            }
-            for (i, &dtok) in draft.iter().enumerate() {
-                if let Err(e) = batch.add(dtok, (pos + 1 + i) as i32, &[0], true) {
-                    ctx.clear_kv_cache();
-                    cached_tokens.clear();
-                    return Err(EngineError::InferenceFailed(format!(
-                        "failed to add speculative token to batch: {e}"
-                    )));
-                }
-            }
-
-            if let Err(e) = ctx.decode(batch) {
-                ctx.clear_kv_cache();
-                cached_tokens.clear();
-                return Err(EngineError::InferenceFailed(format!(
-                    "decode step failed: {e}"
-                )));
-            }
-            cached_tokens.push(pending_token);
-
-            if draft.is_empty() {
-                let next_token = sampler.sample(ctx, -1);
-                match emitter.emit(next_token) {
-                    EmitOutcome::Continue => {
-                        pending_token = next_token;
-                    }
-                    EmitOutcome::Stop(reason) => {
-                        finish_reason = reason;
-                        break;
-                    }
-                    EmitOutcome::Canceled => {
-                        canceled = true;
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            // Speculative verification: batch index `j` holds logits after token `j - 1`
-            // (so index `0` predicts after `pending_token`, index `j` predicts after
-            // `draft[j - 1]`, and index `draft.len()` predicts the bonus token after
-            // `draft[draft.len() - 1]`).
-            let total_decoded = pos + 1 + draft.len();
-            let mut accepted = 0usize;
-            let mut next_token: Option<LlamaToken> = None;
-            let mut early_exit: Option<(Option<FinishReason>, bool)> = None;
-
-            for (j, &dtok) in draft.iter().enumerate() {
-                // Lazy sampling avoids scanning vocab logits past the first mismatch.
-                let verified = sampler.sample(ctx, j as i32);
-                if verified == dtok {
-                    accepted += 1;
-                    match emitter.emit(dtok) {
-                        EmitOutcome::Continue => {
-                            cached_tokens.push(dtok);
-                        }
-                        EmitOutcome::Stop(reason) => {
-                            early_exit = Some((Some(reason), false));
-                            break;
-                        }
-                        EmitOutcome::Canceled => {
-                            early_exit = Some((None, true));
-                            break;
-                        }
-                    }
-                } else {
-                    next_token = Some(verified);
-                    break;
-                }
-            }
-
-            let draft_len = draft.len();
-            if let Some(spec) = &mut spec {
-                spec.record(accepted);
-            }
-
-            // Truncate any rejected or uncommitted trailing draft tokens so seq 0's KV
-            // cache matches `cached_tokens` exactly.
-            let keep_len = cached_tokens.len();
-            if keep_len < total_decoded {
-                match ctx.clear_kv_cache_seq(Some(0), Some(keep_len as u32), None) {
-                    Ok(true) => {}
-                    Ok(false) | Err(_) => {
-                        debug!(
-                            "partial KV eviction failed during speculative decode; resetting cache"
-                        );
-                        ctx.clear_kv_cache();
-                        cached_tokens.clear();
-                        if early_exit.is_none() {
-                            return Err(EngineError::InferenceFailed(
-                                "failed to truncate rejected speculative tokens from KV cache"
-                                    .into(),
-                            ));
-                        }
-                    }
-                }
-            }
-
-            if let Some((reason, was_canceled)) = early_exit {
-                if let Some(r) = reason {
-                    finish_reason = r;
-                }
-                canceled = was_canceled;
-                break;
-            }
-
-            let bonus_or_fix = match next_token {
-                Some(v) => v,
-                None => sampler.sample(ctx, draft_len as i32),
-            };
-
-            match emitter.emit(bonus_or_fix) {
-                EmitOutcome::Continue => {
-                    pending_token = bonus_or_fix;
-                }
-                EmitOutcome::Stop(reason) => {
-                    finish_reason = reason;
-                    break;
-                }
-                EmitOutcome::Canceled => {
-                    canceled = true;
-                    break;
-                }
-            }
+        if self.limits.suspend_after.is_some() && !uses_grammar(request) {
+            self.gate.enter_reply();
         }
+        let result = self.run_reply(&mut reply, config, on_event);
+        self.gate.leave_reply();
+        result?;
 
-        if let Some(spec) = &spec {
-            let record_start = prompt_len.saturating_sub(NGRAM_POOL_PROMPT_TAIL);
-            if record_start < cached_tokens.len() {
-                ngram_pool.record_tokens(&cached_tokens[record_start..]);
+        if let Some(state) = &mut self.state
+            && let Some(spec) = &reply.spec
+        {
+            let record_start = reply.prompt_len.saturating_sub(NGRAM_POOL_PROMPT_TAIL);
+            if record_start < state.cached_tokens.len() {
+                state
+                    .ngram_pool
+                    .record_tokens(&state.cached_tokens[record_start..]);
             }
-            spec.log_summary(&config.id, emitter.completion_tokens);
+            spec.log_summary(&config.id, reply.completion_tokens);
         }
+        Ok(reply.into_result(on_event))
+    }
 
-        Ok(GenerationResult {
-            text: emitter.generated_text,
-            prompt_tokens: prompt_token_count,
-            completion_tokens: emitter.completion_tokens,
-            finish_reason,
-            canceled,
-        })
+    fn unloading(&mut self) {
+        self.stash(true);
     }
 
     fn run_batched_loop(
@@ -1506,6 +1572,28 @@ impl ModelAdapter for LlamaAdapter {
         let mut prefill_commits: Vec<(usize, usize, Option<i32>)> = Vec::with_capacity(n_slots);
         let mut sample_targets: Vec<(usize, i32)> = Vec::with_capacity(n_slots);
 
+        let carried = {
+            let mut carry = self.carry.lock().unwrap_or_else(PoisonError::into_inner);
+            carry.take().filter(|c| c.file.is_some() && c.file == self.file)
+        };
+        if let Some(mut carried) = carried {
+            *ngram_pool = carried.ngram_pool;
+            // Most recent first, in case not all of them fit.
+            for slot in &mut slots {
+                let Some(saved) = carried.seqs.pop() else { break };
+                // SAFETY: saved by `state_seq_get_data_ext` from the same model
+                // file and configuration.
+                let restored = unsafe {
+                    ctx.state_seq_set_data_ext(&saved.data, slot.seq_id, LlamaStateSeqFlags::empty())
+                };
+                if restored {
+                    slot.tokens = saved.tokens;
+                } else {
+                    let _ = ctx.clear_kv_cache_seq(Some(slot.seq_id as u32), None, None);
+                }
+            }
+        }
+
         info!(
             model_id = %config.id,
             parallel_slots = n_slots,
@@ -1521,6 +1609,23 @@ impl ModelAdapter for LlamaAdapter {
             let all_idle = slots.iter().all(|s| matches!(s.phase, SlotPhase::Idle));
             if all_idle && pending.is_empty() {
                 if shutting_down {
+                    if !self.gate.is_closed() {
+                        slots.sort_by_key(|s| std::cmp::Reverse(s.last_used_tick));
+                        let mut seqs: Vec<SavedSeq> = slots
+                            .iter()
+                            .filter(|s| s.tokens.len() >= MIN_SNAPSHOT_TOKENS)
+                            .map_while(|s| {
+                                LlamaState::save_seq(ctx, s.seq_id, &s.tokens, &self.limits, || false)
+                            })
+                            .collect();
+                        seqs.reverse();
+                        *self.carry.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(Carried {
+                                file: self.file,
+                                seqs,
+                                ngram_pool: std::mem::replace(ngram_pool, NgramPool::new(0)),
+                            });
+                    }
                     if let Some(ack) = shutdown_ack.take() {
                         let _ = ack.send(());
                     }
@@ -1919,11 +2024,12 @@ struct SlotRequestState {
     stop: Vec<String>,
     sampler: LlamaSampler,
     decoder: encoding_rs::Decoder,
-    generated_text: String,
+    text: ReplyText,
     completion_tokens: u32,
     spec: Option<Speculator>,
     admitted_tick: u64,
     responder: SlotResponder,
+    _guard: Option<InFlightGuard>,
 }
 
 enum SlotPhase {
@@ -2028,17 +2134,8 @@ impl BatchSlot {
             return false;
         }
         decode_piece(model, token, &mut req.decoder, piece_bytes, piece_buf);
-        req.generated_text.push_str(piece_buf);
         req.completion_tokens += 1;
-
-        if !req.stop.is_empty()
-            && let Some(stop_seq) = check_stop_sequences(&req.generated_text, &req.stop)
-        {
-            let keep = req.generated_text.len() - stop_seq.len();
-            req.generated_text.truncate(keep);
-            self.finish(FinishReason::Stop, false, tick);
-            return false;
-        }
+        let (text, stopped) = req.text.push(piece_buf, &req.stop);
         if let SlotResponder::Stream {
             id,
             created,
@@ -2051,8 +2148,14 @@ impl BatchSlot {
                 self.cancel();
                 return false;
             }
-            self.outbox
-                .push_back(batch_token_chunk(id, *created, model_id, piece_buf));
+            if !text.is_empty() {
+                self.outbox
+                    .push_back(batch_token_chunk(id, *created, model_id, text));
+            }
+        }
+        if stopped {
+            self.finish(FinishReason::Stop, false, tick);
+            return false;
         }
         if req.completion_tokens as usize >= req.max_tokens || self.tokens.len() >= context_size {
             self.finish(FinishReason::Length, false, tick);
@@ -2102,7 +2205,18 @@ impl BatchSlot {
         let (SlotPhase::Prefill { req, .. } | SlotPhase::Decode { req, .. }) = old else {
             return;
         };
-        let req = *req;
+        let mut req = *req;
+        if !canceled
+            && let SlotResponder::Stream {
+                id, created, model, ..
+            } = &req.responder
+        {
+            let rest = req.text.flush();
+            if !rest.is_empty() {
+                self.outbox
+                    .push_back(batch_token_chunk(id, *created, model, rest));
+            }
+        }
         match req.responder {
             SlotResponder::Unary {
                 id,
@@ -2119,7 +2233,7 @@ impl BatchSlot {
                         index: 0,
                         message: ChatMessage {
                             role: "assistant".into(),
-                            content: req.generated_text,
+                            content: req.text.into_string(),
                         },
                         finish_reason: reason.as_str().to_owned(),
                     }],
@@ -2176,23 +2290,28 @@ fn admit_batch_command(
     slot_idle_flags: &mut Vec<bool>,
     slot_lru_ticks: &mut Vec<u64>,
 ) {
-    let (mut request, is_stream, unary_ack, stream_pair) = match cmd {
-        WorkerCommand::Chat { request, ack } => {
+    let (mut request, is_stream, unary_ack, stream_pair, guard) = match cmd {
+        WorkerCommand::Chat {
+            request,
+            ack,
+            guard,
+        } => {
             if ack.is_closed() {
                 return;
             }
-            (request, false, Some(ack), None)
+            (request, false, Some(ack), None, guard)
         }
         WorkerCommand::ChatStream {
             request,
             chunks,
             done,
+            guard,
         } => {
             if chunks.is_closed() {
                 let _ = done.send(Ok(()));
                 return;
             }
-            (request, true, None, Some((chunks, done)))
+            (request, true, None, Some((chunks, done)), guard)
         }
         WorkerCommand::Load { .. } | WorkerCommand::Shutdown { .. } => return,
     };
@@ -2399,11 +2518,12 @@ fn admit_batch_command(
             stop: request.stop,
             sampler,
             decoder: encoding_rs::UTF_8.new_decoder(),
-            generated_text: String::with_capacity(max_tokens.min(256).saturating_mul(4)),
+            text: ReplyText::default(),
             completion_tokens: 0,
             spec: Speculator::for_model(config),
             admitted_tick: tick,
             responder,
+            _guard: guard,
         }),
     };
     if is_stream {
@@ -2411,53 +2531,195 @@ fn admit_batch_command(
     }
 }
 
-enum EmitOutcome {
-    Continue,
-    Stop(FinishReason),
+enum Finish {
+    Reason(FinishReason),
     Canceled,
 }
 
-struct TokenEmitter<'a, 'b> {
-    model: &'a LlamaModel,
-    piece_bytes: &'a mut Vec<u8>,
-    piece_buf: &'a mut String,
+/// One reply in progress, apart from the model that produces it: nothing here
+/// points into the model, so it survives a suspend. (A grammar sampler does
+/// point there, which is why such replies are never suspended.)
+struct Reply<'a> {
+    prompt_len: usize,
+    context_size: usize,
+    max_tokens: usize,
+    stops: &'a [String],
+    sampler: LlamaSampler,
+    spec: Option<Speculator>,
     decoder: encoding_rs::Decoder,
-    generated_text: String,
-    stop_sequences: &'a [String],
+    text: ReplyText,
     completion_tokens: u32,
-    on_event: &'b mut dyn FnMut(GenerationEvent<'_>) -> ControlFlow<()>,
+    /// Sampled and sent, but not yet decoded into the KV cache.
+    pending_token: LlamaToken,
+    finish: Option<Finish>,
 }
 
-impl TokenEmitter<'_, '_> {
-    fn emit(&mut self, token: LlamaToken) -> EmitOutcome {
-        if self.model.vocab().is_eog(token) {
-            return EmitOutcome::Stop(FinishReason::Stop);
+impl Reply<'_> {
+    /// Add one sampled token to the reply and make it the pending one. Returns
+    /// `false` when that ended the reply (`finish` is set).
+    fn emit(
+        &mut self,
+        token: LlamaToken,
+        state: &mut LlamaState,
+        on_event: &mut dyn FnMut(GenerationEvent<'_>) -> ControlFlow<()>,
+    ) -> bool {
+        if state.model.vocab().is_eog(token) {
+            self.finish = Some(Finish::Reason(FinishReason::Stop));
+            return false;
         }
-
         decode_piece(
-            self.model,
+            &state.model,
             token,
             &mut self.decoder,
-            self.piece_bytes,
-            self.piece_buf,
+            &mut state.piece_bytes,
+            &mut state.piece_buf,
         );
-        let piece = self.piece_buf.as_str();
-        self.generated_text.push_str(piece);
         self.completion_tokens += 1;
+        self.pending_token = token;
 
-        if !self.stop_sequences.is_empty()
-            && let Some(stop_seq) = check_stop_sequences(&self.generated_text, self.stop_sequences)
+        let (text, stopped) = self.text.push(&state.piece_buf, self.stops);
+        let event = if text.is_empty() {
+            GenerationEvent::Waiting
+        } else {
+            GenerationEvent::Token { text }
+        };
+        if on_event(event).is_break() {
+            self.finish = Some(Finish::Canceled);
+        } else if stopped {
+            self.finish = Some(Finish::Reason(FinishReason::Stop));
+        } else if self.completion_tokens as usize >= self.max_tokens {
+            self.finish = Some(Finish::Reason(FinishReason::Length));
+        }
+        self.finish.is_none()
+    }
+
+    fn into_result(
+        mut self,
+        on_event: &mut dyn FnMut(GenerationEvent<'_>) -> ControlFlow<()>,
+    ) -> GenerationResult {
+        let canceled = matches!(self.finish, Some(Finish::Canceled));
+        if !canceled {
+            let rest = self.text.flush();
+            if !rest.is_empty() {
+                let _ = on_event(GenerationEvent::Token { text: rest });
+            }
+        }
+        GenerationResult {
+            text: self.text.into_string(),
+            prompt_tokens: self.prompt_len as u32,
+            completion_tokens: self.completion_tokens,
+            finish_reason: match self.finish {
+                Some(Finish::Reason(reason)) => reason,
+                _ => FinishReason::Length,
+            },
+            canceled,
+        }
+    }
+}
+
+impl LlamaState {
+    /// Decode the pending token plus any drafted ones, and emit what follows.
+    fn step(
+        &mut self,
+        reply: &mut Reply<'_>,
+        on_event: &mut dyn FnMut(GenerationEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<(), EngineError> {
+        let pos = self.cached_tokens.len();
+        if pos >= reply.context_size {
+            reply.finish = Some(Finish::Reason(FinishReason::Length));
+            return Ok(());
+        }
+
+        let draft = match &mut reply.spec {
+            Some(spec) => {
+                let limit = choose_speculative_draft_cap(
+                    usize::MAX,
+                    reply.max_tokens - reply.completion_tokens as usize,
+                    pos,
+                    reply.context_size,
+                    self.batch_capacity,
+                );
+                spec.propose(&self.cached_tokens, reply.pending_token, &self.ngram_pool, limit);
+                std::mem::take(&mut spec.draft)
+            }
+            None => Vec::new(),
+        };
+
+        self.batch.clear();
+        let result = std::iter::once(&reply.pending_token)
+            .chain(&draft)
+            .enumerate()
+            .try_for_each(|(i, &t)| self.batch.add(t, (pos + i) as i32, &[0], true))
+            .map_err(|e| format!("failed to add token to batch: {e}"))
+            .and_then(|()| {
+                self.ctx
+                    .decode(&mut self.batch)
+                    .map_err(|e| format!("decode step failed: {e}"))
+            });
+        if let Err(e) = result {
+            self.reset_kv_cache();
+            return Err(EngineError::InferenceFailed(e));
+        }
+        self.cached_tokens.push(reply.pending_token);
+
+        // Row `i` predicts the token after `draft[i - 1]`. Keep going while the
+        // model picks what was drafted; the first disagreement, or the token
+        // after the last draft, becomes the next pending token.
+        let mut accepted = 0;
+        loop {
+            let token = reply.sampler.sample(&self.ctx, accepted as i32);
+            let agreed = draft.get(accepted) == Some(&token);
+            accepted += usize::from(agreed);
+            if !reply.emit(token, self, on_event) || !agreed {
+                break;
+            }
+            self.cached_tokens.push(token);
+        }
+
+        // Drop drafted tokens that are not part of the reply from the KV cache.
+        let keep = self.cached_tokens.len();
+        if keep < pos + 1 + draft.len()
+            && !matches!(
+                self.ctx.clear_kv_cache_seq(Some(0), Some(keep as u32), None),
+                Ok(true)
+            )
         {
-            self.generated_text
-                .truncate(self.generated_text.len() - stop_seq.len());
-            return EmitOutcome::Stop(FinishReason::Stop);
+            self.reset_kv_cache();
+            if reply.finish.is_none() {
+                return Err(EngineError::InferenceFailed(
+                    "this model cannot roll back rejected speculative tokens; set speculative_ngram = false".into(),
+                ));
+            }
         }
-
-        if (self.on_event)(GenerationEvent::Token { text: piece }).is_break() {
-            return EmitOutcome::Canceled;
+        if let Some(spec) = &mut reply.spec {
+            spec.draft = draft;
+            spec.record(accepted);
         }
+        Ok(())
+    }
+}
 
-        EmitOutcome::Continue
+impl LlamaAdapter {
+    /// Generate until the reply ends, giving up the model in between when the
+    /// scheduler asks for it.
+    fn run_reply(
+        &mut self,
+        reply: &mut Reply<'_>,
+        config: &ModelConfig,
+        on_event: &mut dyn FnMut(GenerationEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<(), EngineError> {
+        while reply.finish.is_none() {
+            if self.gate.suspend_requested() {
+                let mut client_gone = || on_event(GenerationEvent::Waiting).is_break();
+                if !self.suspend_reply(config, &mut client_gone)? {
+                    reply.finish = Some(Finish::Canceled);
+                    break;
+                }
+            }
+            let state = self.state.as_mut().expect("resumed or never suspended");
+            state.step(reply, on_event)?;
+        }
+        Ok(())
     }
 }
 
@@ -2678,7 +2940,9 @@ mod scripted_adapter_tests {
         let mut events = Vec::new();
         let result = a
             .generate(&minimal_req(), &minimal_cfg(), &mut |e| {
-                let GenerationEvent::Token { text } = e;
+                let GenerationEvent::Token { text } = e else {
+                    return ControlFlow::Continue(());
+                };
                 events.push(text.to_string());
                 ControlFlow::Continue(())
             })
@@ -2773,9 +3037,10 @@ mod perf_helper_tests {
         assert_eq!(chunk_ranges(3, 0), vec![(0, 1), (1, 2), (2, 3)]);
     }
 
-    fn snap(start: i32, len: usize) -> PrefixSnapshot {
-        PrefixSnapshot {
+    fn snap(start: i32, len: usize) -> SavedSeq {
+        SavedSeq {
             tokens: (start..start + len as i32).map(LlamaToken).collect(),
+            _permit: None,
             data: vec![0u8; 4],
         }
     }

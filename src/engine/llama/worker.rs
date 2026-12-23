@@ -121,11 +121,15 @@ fn dispatch<M: ModelAdapter>(
             error!("worker: received duplicate Load command");
             DispatchOutcome::Continue
         }
-        WorkerCommand::Chat { request, ack } => {
+        WorkerCommand::Chat {
+            request,
+            ack,
+            guard: _guard,
+        } => {
             if ack.is_closed() {
                 return DispatchOutcome::Continue;
             }
-            let result = handle_chat(adapter, config, request);
+            let result = handle_chat(adapter, config, request, &|| ack.is_closed());
             let _ = ack.send(result);
             DispatchOutcome::Continue
         }
@@ -133,6 +137,7 @@ fn dispatch<M: ModelAdapter>(
             request,
             chunks,
             done,
+            guard: _guard,
         } => {
             if chunks.is_closed() {
                 let _ = done.send(Ok(()));
@@ -143,6 +148,7 @@ fn dispatch<M: ModelAdapter>(
             DispatchOutcome::Continue
         }
         WorkerCommand::Shutdown { ack } => {
+            adapter.unloading();
             let _ = ack.send(());
             DispatchOutcome::Shutdown
         }
@@ -178,13 +184,19 @@ fn handle_chat<M: ModelAdapter>(
     adapter: &mut M,
     config: &ModelConfig,
     request: ChatCompletionRequest,
+    client_gone: &dyn Fn() -> bool,
 ) -> Result<ChatCompletionResponse, EngineError> {
     let id = completion_id();
     let created = unix_timestamp();
 
-    // Non-streaming: adapter accumulates text internally, callback is a no-op.
+    // Non-streaming: the adapter accumulates text internally; the callback only
+    // stops work nobody waits for any more.
     let result = adapter.generate(&request, config, &mut |_event: GenerationEvent<'_>| {
-        ControlFlow::Continue(())
+        if client_gone() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     })?;
 
     Ok(ChatCompletionResponse {
@@ -252,7 +264,9 @@ fn handle_chat_stream<M: ModelAdapter>(
             return ControlFlow::Break(());
         }
 
-        let GenerationEvent::Token { text } = event;
+        let GenerationEvent::Token { text } = event else {
+            return ControlFlow::Continue(());
+        };
         let chunk = build_token_chunk(&id, created, &model_id, text);
 
         // Try a non-blocking send first; only fall back to blocking_send when
@@ -461,7 +475,7 @@ mod tests {
         cmd_tx
             .send(WorkerCommand::Chat {
                 request,
-                ack: chat_tx,
+                ack: chat_tx, guard: None
             })
             .await
             .unwrap();
@@ -519,7 +533,7 @@ mod tests {
             .send(WorkerCommand::ChatStream {
                 request,
                 chunks: chunk_tx,
-                done: done_tx,
+                done: done_tx, guard: None
             })
             .await
             .unwrap();
@@ -591,7 +605,7 @@ mod tests {
             .send(WorkerCommand::ChatStream {
                 request,
                 chunks: chunk_tx,
-                done: done_tx,
+                done: done_tx, guard: None
             })
             .await
             .unwrap();
@@ -663,21 +677,21 @@ mod tests {
         cmd_tx
             .send(WorkerCommand::Chat {
                 request: mk_req("a"),
-                ack: tx1,
+                ack: tx1, guard: None
             })
             .await
             .unwrap();
         cmd_tx
             .send(WorkerCommand::Chat {
                 request: mk_req("b"),
-                ack: tx2,
+                ack: tx2, guard: None
             })
             .await
             .unwrap();
         cmd_tx
             .send(WorkerCommand::Chat {
                 request: mk_req("c"),
-                ack: tx3,
+                ack: tx3, guard: None
             })
             .await
             .unwrap();
@@ -731,7 +745,7 @@ mod tests {
         cmd_tx
             .send(WorkerCommand::Chat {
                 request,
-                ack: chat_tx,
+                ack: chat_tx, guard: None
             })
             .await
             .unwrap();
@@ -779,7 +793,7 @@ mod tests {
         cmd_tx
             .send(WorkerCommand::Chat {
                 request,
-                ack: chat_tx,
+                ack: chat_tx, guard: None
             })
             .await
             .unwrap();
@@ -832,7 +846,7 @@ mod tests {
             .send(WorkerCommand::ChatStream {
                 request,
                 chunks: chunk_tx,
-                done: done_tx,
+                done: done_tx, guard: None
             })
             .await
             .unwrap();
@@ -891,7 +905,7 @@ mod tests {
         cmd_tx
             .send(WorkerCommand::Chat {
                 request,
-                ack: chat_tx,
+                ack: chat_tx, guard: None
             })
             .await
             .unwrap();

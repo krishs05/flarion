@@ -8,6 +8,8 @@ pub fn model_snapshot(state: &Arc<AdminState>) -> Vec<Model> {
         let backend = info.provider.to_string();
         let state_str = if info.loaded {
             "loaded"
+        } else if state.registry.get(&info.id).is_some_and(|b| b.is_suspended()) {
+            "suspended"
         } else if backend == "openai" || backend == "groq" || backend == "anthropic" {
             "remote"
         } else {

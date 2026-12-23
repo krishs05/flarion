@@ -82,6 +82,25 @@ pub trait InferenceBackend: Send + Sync {
     async fn unload_if_idle(&self, _max_idle: std::time::Duration) -> Result<bool, EngineError> {
         Ok(false)
     }
+
+    /// Whether a reply is running that can make way for another model now.
+    fn can_suspend(&self) -> bool {
+        false
+    }
+
+    fn is_suspended(&self) -> bool {
+        false
+    }
+
+    /// Pause the running reply and free the model's memory. After `Ok`, the
+    /// caller must have `resume` run, which brings the reply back.
+    async fn suspend(&self) -> Result<(), EngineError> {
+        Err(EngineError::BackendBusy)
+    }
+
+    /// Wait until the memory for a suspended model is available again, then
+    /// let it continue. Returns once it does, or nobody needs it any more.
+    async fn resume(&self) {}
 }
 
 /// Eviction orchestrator handed to each local backend after registry
@@ -90,4 +109,14 @@ pub trait InferenceBackend: Send + Sync {
 #[async_trait::async_trait]
 pub trait Evictor: Send + Sync {
     async fn unload(&self, model_id: &str) -> Result<(), EngineError>;
+
+    /// See `InferenceBackend::can_suspend`.
+    fn can_suspend(&self, _model_id: &str) -> bool {
+        false
+    }
+
+    /// Suspend a busy model and see to it that it resumes later.
+    async fn suspend(&self, _model_id: &str) -> Result<(), EngineError> {
+        Err(EngineError::BackendBusy)
+    }
 }

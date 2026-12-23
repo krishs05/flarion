@@ -89,6 +89,19 @@ impl crate::engine::backend::Evictor for BackendRegistry {
         })?;
         backend.unload().await
     }
+
+    fn can_suspend(&self, model_id: &str) -> bool {
+        self.get(model_id).is_some_and(|b| b.can_suspend())
+    }
+
+    async fn suspend(&self, model_id: &str) -> Result<(), crate::error::EngineError> {
+        let backend = self.get(model_id).ok_or_else(|| {
+            crate::error::EngineError::ModelNotFound(model_id.to_string())
+        })?;
+        backend.suspend().await?;
+        tokio::spawn(async move { backend.resume().await });
+        Ok(())
+    }
 }
 
 #[cfg(test)]

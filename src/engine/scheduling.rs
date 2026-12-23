@@ -238,6 +238,40 @@ impl ResidentSet {
         None
     }
 
+    /// Used when `pick_eviction_candidates` finds nothing: the busy models to
+    /// suspend so that, together with all idle ones, at least `needed_mb` can
+    /// be freed. Longest busy first, and only those `can_suspend` accepts.
+    pub fn pick_suspend_candidates(
+        &self,
+        needed_mb: u64,
+        can_suspend: impl Fn(&str) -> bool,
+    ) -> Option<Vec<String>> {
+        use std::sync::atomic::Ordering;
+        if self.budget_mb == 0 {
+            return None;
+        }
+        let inner = self.inner.lock().ok()?;
+        let mut sum = 0u64;
+        let mut busy = Vec::new();
+        for (id, entry) in inner.loaded.iter().filter(|(_, e)| !e.pinned) {
+            if entry.in_flight.load(Ordering::Acquire) == 0 {
+                sum = sum.saturating_add(entry.cost_mb);
+            } else if can_suspend(id) {
+                busy.push((entry.last_used_ms.load(Ordering::Acquire), id, entry.cost_mb));
+            }
+        }
+        busy.sort();
+        let mut chosen = Vec::new();
+        for (_, id, cost_mb) in busy {
+            if sum >= needed_mb {
+                break;
+            }
+            sum = sum.saturating_add(cost_mb);
+            chosen.push(id.clone());
+        }
+        (sum >= needed_mb).then_some(chosen)
+    }
+
     /// Release the reservation for `model_id`. No-op if not reserved.
     pub fn release(&self, model_id: &str) {
         if self.budget_mb == 0 {

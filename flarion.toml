@@ -34,6 +34,16 @@ port = 8080
 # idle eviction (keep loaded forever). Per-model `keep_alive_secs` overrides.
 # keep_alive_secs = 300
 
+# How long a request waits for VRAM held by busy models before it gets a 503.
+# Default 0, or 60 with suspend_replies.
+# vram_wait_secs = 60
+# Pause a running reply when only it is in the way of another model, then
+# continue it on the same connection. Needs a VRAM budget.
+# suspend_replies = true
+# suspend_min_run_secs = 10   # default
+# RAM for conversation state, shared by all local models (MB).
+# saved_state_max_mb = 2048   # default
+
 # Local llama.cpp model
 [[models]]
 id = "my-model"
@@ -61,8 +71,8 @@ gpu_layers = 99
 # yarn_beta_fast = 32.0      # YaRN low correction dim
 # yarn_beta_slow = 1.0       # YaRN high correction dim
 # yarn_orig_ctx = 4096       # YaRN original training context size
-# speculative_ngram = true   # enable pure-Rust n-gram speculative decoding (greedy)
-# speculative_draft_max = 8  # max speculative draft tokens per step (1..=16)
+# speculative_ngram = true   # n-gram speculative decoding; changes speed, not the distribution
+# speculative_draft_max = 32 # max speculative draft tokens per step (1..=64), adapts below that
 # parallel_slots = 1         # concurrent continuous-batching slots (1..=64; >1 enables kv_unified)
 # seed = 42
 # Phase 2f: lazy = true defers model load until first request.

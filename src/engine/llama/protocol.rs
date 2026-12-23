@@ -1,7 +1,37 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
 use tokio::sync::{mpsc, oneshot};
 
 use crate::api::types::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse};
 use crate::error::EngineError;
+
+/// Keeps a model's `in_flight` count up while a request needs it. Travels with
+/// the command: when a client disconnects its future is dropped at once, but
+/// the worker may still be busy with the request.
+pub(crate) struct InFlightGuard {
+    counter: Arc<AtomicU32>,
+    last_used_ms: Arc<AtomicU64>,
+}
+
+impl InFlightGuard {
+    pub(super) fn new(counter: Arc<AtomicU32>, last_used_ms: Arc<AtomicU64>) -> Self {
+        Self {
+            counter,
+            last_used_ms,
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        // Record completion timestamp before releasing in_flight so
+        // unload_if_idle observing in_flight == 0 sees the completion time.
+        self.last_used_ms
+            .store(super::now_unix_ms(), Ordering::Release);
+        self.counter.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// Commands sent from `LlamaBackend` (async side) to the worker OS thread.
 pub(super) enum WorkerCommand {
@@ -20,6 +50,7 @@ pub(super) enum WorkerCommand {
     Chat {
         request: ChatCompletionRequest,
         ack: oneshot::Sender<Result<ChatCompletionResponse, EngineError>>,
+        guard: Option<InFlightGuard>,
     },
 
     /// Streaming chat completion. Worker sends chunks to `chunks` as they
@@ -30,6 +61,7 @@ pub(super) enum WorkerCommand {
         request: ChatCompletionRequest,
         chunks: mpsc::Sender<ChatCompletionChunk>,
         done: oneshot::Sender<Result<(), EngineError>>,
+        guard: Option<InFlightGuard>,
     },
 
     /// Graceful shutdown. Worker finishes any in-progress inference, drops

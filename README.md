@@ -54,6 +54,7 @@ Most teams either run **one model in one process** (llama.cpp server, Ollama) or
 | Area | What you get |
 | --- | --- |
 | **Local inference** | llama.cpp (`llama-cpp-2`) backend with GGUF weights, full GPU offload, multi-GPU tensor split, lazy loading, LRU eviction, model pinning. |
+| **Suspend and resume** | A model can pause in the middle of a streamed reply, make room for another model, and continue the same stream afterwards. [Details](#suspending-replies). |
 | **Cloud backends** | OpenAI, Groq, Anthropic — `backend = "openai" \| "groq" \| "anthropic"` behind the same API, with env-var interpolation for secrets. |
 | **Smart routing** | Per-request rules (prompt length, streaming flag, headers, content regex) with ordered backend fallback. |
 | **Observability** | Prometheus metrics: request counters, TTFT & duration histograms, VRAM budget/reservation gauges, eviction counters, build info. |
@@ -424,7 +425,29 @@ lazy         = true                  # loaded on first request
 
 - First request to a lazy model pays a 3–10 s cold-start cost.
 - If loading would exceed the budget, Flarion evicts the least-recently-used unpinned, non-busy model. If no candidate exists (all pinned or all busy), the request returns 503 with `Retry-After: 5`.
-- VRAM footprint is estimated as `file size × 1.2` unless `vram_mb` overrides it.
+- VRAM footprint is computed from the GGUF header (offloaded weights, KV cache for `context_size`, compute buffers) unless `vram_mb` overrides it.
+- Conversations survive an eviction: their KV state stays in RAM and is used again when the model returns, so a follow-up does not read the whole history again. `saved_state_max_mb` (default 2048) limits this memory across all local models.
+- `vram_wait_secs = N` makes a request wait for busy models instead of failing at once.
+
+### Suspending replies
+
+Two models that do not fit together, and one of them is busy writing a long answer. By default the other request gets a 503. With `suspend_replies`, Flarion pauses the answer, runs the other model, then continues:
+
+```toml
+[server]
+vram_budget_mb       = 22000
+suspend_replies      = true
+suspend_min_run_secs = 10    # a model runs at least this long before it can be paused
+vram_wait_secs       = 60    # default with suspend_replies
+```
+
+1. The running reply stops at a token boundary. Its KV state moves to RAM, its context and weights are freed.
+2. The other model loads and answers.
+3. Once that model is idle (or has itself run for `suspend_min_run_secs`), the first one loads again, its state is copied back, and the reply continues on the same connection. The client sees a pause, no error and no repeated text.
+
+The reply comes out as if it had never been interrupted, sampled replies included, because the sampler state is kept too. If the saved state cannot be restored, the conversation is read again from its tokens and `flarion_reply_suspends_total{outcome="recomputed"}` counts it.
+
+A reply is not suspended when it uses a grammar (`response_format`), when its model is pinned or has `parallel_slots > 1`, while its prompt is still being read, while its client has stopped reading the stream, or when its state would exceed `saved_state_max_mb`. The other request then waits up to `vram_wait_secs`. Non-streaming replies can be suspended as well and count the pause against the 300 s request timeout.
 
 ## Metrics
 
@@ -445,6 +468,8 @@ path    = "/metrics"
 - `flarion_model_loads_total{model, result}` — `{success, over_budget, load_failed}`
 - `flarion_model_evictions_total{gpu, model, reason}`
 - `flarion_model_unloads_total{model, result}`
+- `flarion_reply_suspends_total{model, outcome}` — `{resumed, recomputed, refused, client_gone, failed}`
+- `flarion_saved_state_skipped_total`
 
 #### Histograms
 
@@ -452,6 +477,7 @@ path    = "/metrics"
 - `flarion_request_duration_seconds{route, backend}`
 - `flarion_prompt_tokens{route, backend}`
 - `flarion_completion_tokens{route, backend}`
+- `flarion_reply_suspended_seconds`
 
 #### Gauges
 
@@ -459,6 +485,7 @@ path    = "/metrics"
 - `flarion_vram_budget_mb{gpu}`
 - `flarion_vram_reserved_mb{gpu, model}`
 - `flarion_backend_poisoned{model}`
+- `flarion_saved_state_bytes`
 
 ## Building
 
@@ -468,6 +495,14 @@ cargo build --release
 ```
 
 Requires Rust edition 2024. Build produces `target/release/flarion` (`.exe` on Windows).
+
+This single binary uses AVX2. On CPUs with AVX-512 or AMX, prompts are read about twice as fast with:
+
+```bash
+cargo build --release --features cpu-dispatch
+```
+
+It builds llama.cpp's CPU code once per instruction set and picks the best one at startup, so the same build runs on old and new CPUs. The binary then needs the `libggml*` and `libllama*` files next to it: copy them along when you deploy, and do not use `cargo install`. Tested on Linux only.
 
 ### GPU Support
 

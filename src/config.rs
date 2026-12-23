@@ -207,6 +207,31 @@ pub struct ServerConfig {
     /// `None` or `Some(0)` disables idle eviction (keep loaded forever).
     #[serde(default)]
     pub keep_alive_secs: Option<u64>,
+
+    /// When only a half-finished reply of another model is in the way of a
+    /// load, pause that reply, run the new request, then continue the same
+    /// reply. Needs a VRAM budget and `parallel_slots = 1`. Default false.
+    #[serde(default)]
+    pub suspend_replies: bool,
+    /// How long a model runs before it can be suspended (default 10, at least 1).
+    #[serde(default = "default_suspend_min_run_secs")]
+    pub suspend_min_run_secs: u64,
+    /// How long a request waits for memory held by busy models before it fails
+    /// with 503. Default 0, or 60 with `suspend_replies`.
+    #[serde(default)]
+    pub vram_wait_secs: Option<u64>,
+    /// RAM for conversation state (prefix cache, unloaded and suspended
+    /// models), shared by all local models. Default 2048 MB.
+    #[serde(default = "default_saved_state_max_mb")]
+    pub saved_state_max_mb: u64,
+}
+
+fn default_suspend_min_run_secs() -> u64 {
+    10
+}
+
+fn default_saved_state_max_mb() -> u64 {
+    2048
 }
 
 impl Default for ServerConfig {
@@ -223,11 +248,28 @@ impl Default for ServerConfig {
             vram_budget_headroom_mb: default_vram_headroom_mb(),
             vram_budget_overrides: std::collections::HashMap::new(),
             keep_alive_secs: None,
+            suspend_replies: false,
+            suspend_min_run_secs: default_suspend_min_run_secs(),
+            vram_wait_secs: None,
+            saved_state_max_mb: default_saved_state_max_mb(),
         }
     }
 }
 
 impl ServerConfig {
+    pub fn local_limits(&self) -> crate::engine::llama::LocalLimits {
+        use std::time::Duration;
+        let default_wait = if self.suspend_replies { 60 } else { 0 };
+        crate::engine::llama::LocalLimits {
+            saved_state: crate::engine::llama::StateBudget::new(self.saved_state_max_mb),
+            suspend_after: self
+                .suspend_replies
+                // Below a second, two busy models would only swap.
+                .then(|| Duration::from_secs(self.suspend_min_run_secs.max(1))),
+            vram_wait: Duration::from_secs(self.vram_wait_secs.unwrap_or(default_wait)),
+        }
+    }
+
     /// True when `host` is a loopback address (drives auth/CORS defaults).
     ///
     /// We match the literal host string rather than DNS-resolving — an
@@ -2645,6 +2687,19 @@ max_tokens_cap = 16384
         };
         assert!(config.validate().is_ok());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn local_limits_follow_suspend_settings() {
+        use std::time::Duration;
+        let limits = |toml: &str| toml::from_str::<ServerConfig>(toml).unwrap().local_limits();
+        let off = limits("");
+        assert_eq!((off.suspend_after, off.vram_wait), (None, Duration::ZERO));
+        let on = limits("suspend_replies = true\nsuspend_min_run_secs = 0");
+        assert_eq!(on.suspend_after, Some(Duration::from_secs(1)));
+        assert_eq!(on.vram_wait, Duration::from_secs(60));
+        let wait = limits("suspend_replies = true\nvram_wait_secs = 5").vram_wait;
+        assert_eq!(wait, Duration::from_secs(5));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 mod cpu;
 mod inference;
 mod protocol;
+mod reply_text;
+mod suspend;
 mod template;
 mod worker;
 
@@ -20,7 +22,15 @@ use crate::engine::scheduling::{Placement, ResolvedPlacement, Scheduler};
 use crate::error::EngineError;
 
 use inference::LlamaAdapter;
-use protocol::WorkerCommand;
+use protocol::{InFlightGuard, WorkerCommand};
+pub use suspend::{LocalLimits, StateBudget};
+use suspend::{CarrySlot, LoadArgs, SuspendGate};
+
+/// Longest wait for a reply to reach a token boundary and copy its state.
+/// Loads of other models wait meanwhile, so this stays short.
+const SUSPEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a load looks again whether a busy model can make way.
+const VRAM_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) struct LoadedState {
     cmd_tx: mpsc::Sender<WorkerCommand>,
@@ -58,6 +68,12 @@ pub struct LlamaBackend {
     /// Idle TTL after which the background sweeper may unload this model.
     /// `None` when disabled (`None`/`Some(0)`) or when `config.pin == true`.
     keep_alive: Option<Duration>,
+
+    limits: LocalLimits,
+    /// Conversations of the last unload, for the next load.
+    carry: CarrySlot,
+    /// Gate of the current worker thread.
+    gate: std::sync::Mutex<Option<Arc<SuspendGate>>>,
 }
 
 fn now_unix_ms() -> u64 {
@@ -102,7 +118,72 @@ impl LlamaBackend {
             evictor: OnceCell::new(),
             placement: Mutex::new(initial_placement),
             keep_alive,
+            limits: LocalLimits::default(),
+            carry: CarrySlot::default(),
+            gate: std::sync::Mutex::new(None),
         })
+    }
+
+    pub fn with_limits(mut self, limits: LocalLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    fn gate(&self) -> Option<Arc<SuspendGate>> {
+        self.gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Give back the VRAM reservation. Auto-placed models return to `Auto`, so
+    /// the next load picks the best device again.
+    async fn release_reservation(&self) {
+        let mut placement = self.placement.lock().await;
+        if let ResolvedPlacement::Resolved(p) = &*placement {
+            self.scheduler.release(&self.config.id, p.gpus());
+            for &gpu_id in p.gpus() {
+                crate::metrics::set_vram_reserved_on_gpu(&self.config.id, gpu_id, 0);
+            }
+        }
+        if self.config.gpus.is_empty() {
+            *placement = ResolvedPlacement::Auto;
+        }
+    }
+
+    /// Whether waiting for other models can help at all.
+    async fn fits_an_empty_budget(&self) -> bool {
+        let Ok(placement) = self.resolve_placement_or_fail().await else {
+            return false;
+        };
+        placement
+            .per_device_cost(self.estimated_vram_mb)
+            .iter()
+            .all(|&(gpu_id, cost)| {
+                self.scheduler
+                    .set(gpu_id)
+                    .is_some_and(|set| cost <= set.budget_mb())
+            })
+    }
+
+    /// Reserve memory, waiting up to `limits.vram_wait` for busy models.
+    /// Returns the coordinator lock so the load that follows stays serialized;
+    /// it is free while waiting, since a suspended model needs it to return.
+    async fn reserve_or_wait(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, EngineError> {
+        let deadline = tokio::time::Instant::now() + self.limits.vram_wait;
+        loop {
+            let coordinator = self.load_coordinator.lock().await;
+            match self.try_reserve_with_eviction().await {
+                Ok(()) => return Ok(coordinator),
+                Err(EngineError::ModelUnavailable(_))
+                    if tokio::time::Instant::now() < deadline
+                        && self.fits_an_empty_budget().await
+                        && !self.draining.load(Ordering::Acquire) => {}
+                Err(e) => return Err(e),
+            }
+            drop(coordinator);
+            tokio::time::sleep(VRAM_POLL_INTERVAL).await;
+        }
     }
 
     /// Resolve the current placement. If Auto, pick the device with the
@@ -150,11 +231,17 @@ impl LlamaBackend {
         let config = self.config.clone();
         let poisoned = self.poisoned.clone();
         let thread_name = format!("flarion-llama-{}", self.config.id);
+        let gate = SuspendGate::new();
+        *self
+            .gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(gate.clone());
+        let adapter = LlamaAdapter::new(self.limits.clone(), gate, self.carry.clone());
 
         let handle = std::thread::Builder::new()
             .name(thread_name)
             .spawn(move || {
-                worker::run(config, cmd_rx, poisoned, LlamaAdapter::default());
+                worker::run(config, cmd_rx, poisoned, adapter);
             })
             .map_err(|e| EngineError::ModelLoadFailed(format!("failed to spawn worker: {e}")))?;
 
@@ -214,24 +301,25 @@ impl LlamaBackend {
         &self,
         notify: Arc<Notify>,
     ) -> Result<mpsc::Sender<WorkerCommand>, EngineError> {
-        let _coord = self.load_coordinator.lock().await;
-
         tracing::info!(
             model_id = %self.config.id,
             estimated_mb = self.estimated_vram_mb,
             "lazy load triggered"
         );
 
-        if let Err(e) = self.try_reserve_with_eviction().await {
-            self.fail_loading(&notify).await;
-            metrics::counter!(
-                "flarion_model_loads_total",
-                "model" => self.config.id.clone(),
-                "result" => "over_budget",
-            )
-            .increment(1);
-            return Err(e);
-        }
+        let _coord = match self.reserve_or_wait().await {
+            Ok(coordinator) => coordinator,
+            Err(e) => {
+                self.fail_loading(&notify).await;
+                metrics::counter!(
+                    "flarion_model_loads_total",
+                    "model" => self.config.id.clone(),
+                    "result" => "over_budget",
+                )
+                .increment(1);
+                return Err(e);
+            }
+        };
 
         // Reservation succeeded — commit_placement ran inside
         // try_reserve_with_eviction for Auto models. Read it out now.
@@ -325,6 +413,9 @@ impl LlamaBackend {
                         )));
                     };
                     let Some(victims) = set.pick_eviction_candidates(needed_mb) else {
+                        if self.suspend_busy_models(&set, needed_mb).await {
+                            continue;
+                        }
                         return Err(EngineError::ModelUnavailable(format!(
                             "VRAM budget exceeded on gpu {gpu_id}: {inner}; no idle, unpinned models can free the missing {needed_mb}MB"
                         )));
@@ -377,6 +468,37 @@ impl LlamaBackend {
                 }
             }
         }
+    }
+
+    /// Pause running replies so that `needed_mb` becomes free, if the settings
+    /// and those replies allow it. Returns whether any memory was freed.
+    async fn suspend_busy_models(
+        &self,
+        set: &crate::engine::scheduling::ResidentSet,
+        needed_mb: u64,
+    ) -> bool {
+        if self.limits.suspend_after.is_none() {
+            return false;
+        }
+        let Some(evictor) = self.evictor.get().and_then(|w| w.upgrade()) else {
+            return false;
+        };
+        let Some(victims) = set.pick_suspend_candidates(needed_mb, |id| evictor.can_suspend(id))
+        else {
+            return false;
+        };
+        let mut freed = false;
+        for victim in victims {
+            match evictor.suspend(&victim).await {
+                Ok(()) => {
+                    info!(model_id = %self.config.id, victim_model_id = %victim, "suspended a reply to free VRAM");
+                    freed = true;
+                }
+                // Finished or refused in the meantime. The caller looks again.
+                Err(e) => tracing::debug!(victim_model_id = %victim, error = %e, "not suspended"),
+            }
+        }
+        freed
     }
 
     async fn fail_loading(&self, notify: &Notify) {
@@ -511,23 +633,7 @@ impl LlamaBackend {
             }
         }
 
-        // Release per-device reservations based on current placement.
-        let placement_guard = self.placement.lock().await;
-        let gpu_ids: Vec<u32> = match &*placement_guard {
-            ResolvedPlacement::Auto => Vec::new(),
-            ResolvedPlacement::Resolved(p) => p.gpus().to_vec(),
-        };
-        drop(placement_guard);
-        self.scheduler.release(&self.config.id, &gpu_ids);
-        for gpu_id in &gpu_ids {
-            crate::metrics::set_vram_reserved_on_gpu(&self.config.id, *gpu_id, 0);
-        }
-
-        // Auto-placed models return to Auto so next load re-best-fits.
-        if self.config.gpus.is_empty() {
-            let mut placement_guard = self.placement.lock().await;
-            *placement_guard = ResolvedPlacement::Auto;
-        }
+        self.release_reservation().await;
 
         metrics::counter!(
             "flarion_model_unloads_total",
@@ -536,29 +642,6 @@ impl LlamaBackend {
         )
         .increment(1);
         tracing::info!(model_id = %self.config.id, reason, "model unloaded");
-    }
-}
-
-pub(crate) struct InFlightGuard {
-    counter: Arc<AtomicU32>,
-    last_used_ms: Arc<AtomicU64>,
-}
-
-impl InFlightGuard {
-    fn new(counter: Arc<AtomicU32>, last_used_ms: Arc<AtomicU64>) -> Self {
-        Self {
-            counter,
-            last_used_ms,
-        }
-    }
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        // Record completion timestamp before releasing in_flight so
-        // unload_if_idle observing in_flight == 0 sees the completion time.
-        self.last_used_ms.store(now_unix_ms(), Ordering::Release);
-        self.counter.fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -572,12 +655,13 @@ impl InferenceBackend for LlamaBackend {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, EngineError> {
-        let (_guard, cmd_tx) = self.ensure_loaded_for_request().await?;
+        let (guard, cmd_tx) = self.ensure_loaded_for_request().await?;
         let (ack_tx, ack_rx) = oneshot::channel();
         cmd_tx
             .send(WorkerCommand::Chat {
                 request,
                 ack: ack_tx,
+                guard: Some(guard),
             })
             .await
             .map_err(|_| EngineError::BackendPoisoned)?;
@@ -589,13 +673,14 @@ impl InferenceBackend for LlamaBackend {
         request: ChatCompletionRequest,
         tx: mpsc::Sender<ChatCompletionChunk>,
     ) -> Result<(), EngineError> {
-        let (_guard, cmd_tx) = self.ensure_loaded_for_request().await?;
+        let (guard, cmd_tx) = self.ensure_loaded_for_request().await?;
         let (done_tx, done_rx) = oneshot::channel();
         cmd_tx
             .send(WorkerCommand::ChatStream {
                 request,
                 chunks: tx,
                 done: done_tx,
+                guard: Some(guard),
             })
             .await
             .map_err(|_| EngineError::BackendPoisoned)?;
@@ -613,7 +698,7 @@ impl InferenceBackend for LlamaBackend {
         ModelInfo {
             id: self.config.id.clone(),
             context_size: self.config.context_size,
-            loaded,
+            loaded: loaded && !self.is_suspended(),
             provider: "local".into(),
         }
     }
@@ -632,6 +717,64 @@ impl InferenceBackend for LlamaBackend {
 
     fn idle_keep_alive(&self) -> Option<Duration> {
         self.keep_alive
+    }
+
+    fn can_suspend(&self) -> bool {
+        !self.config.pin
+            && self.limits.suspend_after.is_some_and(|min_run| {
+                self.gate().is_some_and(|gate| gate.can_suspend(min_run))
+            })
+    }
+
+    fn is_suspended(&self) -> bool {
+        self.gate().is_some_and(|gate| gate.is_suspended())
+    }
+
+    async fn suspend(&self) -> Result<(), EngineError> {
+        let gate = self.gate().ok_or(EngineError::BackendBusy)?;
+        if !gate.request_suspend(SUSPEND_TIMEOUT).await {
+            return Err(EngineError::BackendBusy);
+        }
+        self.release_reservation().await;
+        Ok(())
+    }
+
+    async fn resume(&self) {
+        let Some(gate) = self.gate() else { return };
+        while gate.is_suspended() {
+            if self.in_flight.load(Ordering::Acquire) == 0 {
+                // The client left and no request is queued. If one arrives
+                // right now, `unload` reports busy and we go on.
+                if self.unload().await.is_ok() {
+                    return;
+                }
+                continue;
+            }
+            // Suspending the other model in turn needs its own minimum run, so
+            // two busy models alternate instead of thrashing.
+            let coordinator = self.load_coordinator.lock().await;
+            if self.try_reserve_with_eviction().await.is_ok() {
+                let placement = match &*self.placement.lock().await {
+                    ResolvedPlacement::Resolved(p) => p.clone(),
+                    ResolvedPlacement::Auto => unreachable!("a reservation resolves the placement"),
+                };
+                for (gpu_id, cost) in placement.per_device_cost(self.estimated_vram_mb) {
+                    crate::metrics::set_vram_reserved_on_gpu(&self.config.id, gpu_id, cost);
+                }
+                let (main_gpu, devices, split_mode) = placement.to_llama_args();
+                if !gate.resume(LoadArgs {
+                    main_gpu,
+                    devices,
+                    split_mode,
+                }) {
+                    // Shut down in the meantime.
+                    self.release_reservation().await;
+                }
+                return;
+            }
+            drop(coordinator);
+            tokio::time::sleep(VRAM_POLL_INTERVAL).await;
+        }
     }
 
     async fn unload_if_idle(&self, max_idle: Duration) -> Result<bool, EngineError> {
@@ -664,6 +807,10 @@ impl InferenceBackend for LlamaBackend {
 
     async fn shutdown(&self, grace: Duration) {
         self.draining.store(true, Ordering::Release);
+        // Ends a suspended reply; other work runs on until the grace period.
+        if let Some(gate) = self.gate() {
+            gate.close();
+        }
         let loaded = {
             let mut guard = self.load_state.lock().await;
             match std::mem::replace(&mut *guard, LoadState::Unloaded) {
@@ -701,17 +848,7 @@ impl InferenceBackend for LlamaBackend {
             let _ = tokio::task::spawn_blocking(move || handle.join()).await;
         }
 
-        // Release per-device reservations based on current placement.
-        let placement_guard = self.placement.lock().await;
-        let gpu_ids: Vec<u32> = match &*placement_guard {
-            ResolvedPlacement::Auto => Vec::new(),
-            ResolvedPlacement::Resolved(p) => p.gpus().to_vec(),
-        };
-        drop(placement_guard);
-        self.scheduler.release(&self.config.id, &gpu_ids);
-        for gpu_id in &gpu_ids {
-            crate::metrics::set_vram_reserved_on_gpu(&self.config.id, *gpu_id, 0);
-        }
+        self.release_reservation().await;
         tracing::info!(model_id = %self.config.id, "released reservation on shutdown");
     }
 }

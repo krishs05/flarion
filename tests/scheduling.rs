@@ -424,3 +424,37 @@ fn integration_gpu_id_exceeds_declared_device_count_rejected() {
         "got {err}"
     );
 }
+
+#[test]
+fn suspend_candidates_complete_what_idle_models_can_free() {
+    let set = ResidentSet::new(1000);
+    let reserve = |id: &str, cost_mb, last_used, in_flight, pinned| {
+        set.try_reserve(ReservationRequest {
+            model_id: id,
+            cost_mb,
+            pinned,
+            last_used_ms: Arc::new(AtomicU64::new(last_used)),
+            in_flight: Arc::new(AtomicU32::new(in_flight)),
+        })
+        .unwrap();
+    };
+    reserve("idle", 200, 5, 0, false);
+    reserve("busy_old", 300, 1, 1, false);
+    reserve("busy_new", 300, 2, 1, false);
+    reserve("busy_pinned", 200, 0, 1, true);
+
+    let pick = |needed, can: fn(&str) -> bool| set.pick_suspend_candidates(needed, can);
+    assert_eq!(set.pick_eviction_candidates(400), None);
+    assert_eq!(pick(400, |_| true), Some(vec!["busy_old".to_string()]));
+    assert_eq!(
+        pick(800, |_| true),
+        Some(vec!["busy_old".to_string(), "busy_new".to_string()])
+    );
+    // Nothing is paused for a load that would not fit anyway.
+    assert_eq!(pick(801, |_| true), None);
+    assert_eq!(
+        pick(400, |id| id != "busy_old"),
+        Some(vec!["busy_new".to_string()])
+    );
+    assert_eq!(pick(400, |_| false), None);
+}

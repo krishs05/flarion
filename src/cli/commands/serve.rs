@@ -92,9 +92,17 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     let load_coordinator: Arc<tokio::sync::Mutex<()>> =
         Arc::new(tokio::sync::Mutex::new(()));
 
+    let local_limits = config.server.local_limits();
     let mut registry = BackendRegistry::new();
     for model_cfg in &config.models {
-        match load_backend(model_cfg, scheduler.clone(), load_coordinator.clone()).await {
+        match load_backend(
+            model_cfg,
+            scheduler.clone(),
+            load_coordinator.clone(),
+            local_limits.clone(),
+        )
+        .await
+        {
             Ok(backend) => {
                 tracing::info!(model_id = %model_cfg.id, "model loaded successfully");
                 registry.insert(model_cfg.id.clone(), backend);
@@ -269,6 +277,7 @@ async fn load_backend(
     cfg: &ModelConfig,
     scheduler: std::sync::Arc<crate::engine::scheduling::Scheduler>,
     load_coordinator: std::sync::Arc<tokio::sync::Mutex<()>>,
+    local_limits: crate::engine::llama::LocalLimits,
 ) -> anyhow::Result<Arc<dyn InferenceBackend>> {
     match cfg.backend {
         BackendType::Local => {
@@ -278,7 +287,8 @@ async fn load_backend(
                 .expect("local backend path must be set — earlier validation ensures this");
             let estimated_mb = crate::engine::scheduling::estimate_model_vram_mb(path, cfg)
                 .map_err(|e| anyhow::anyhow!("VRAM estimation failed for '{}': {e}", cfg.id))?;
-            let backend = LlamaBackend::new(cfg, scheduler, estimated_mb, load_coordinator)?;
+            let backend = LlamaBackend::new(cfg, scheduler, estimated_mb, load_coordinator)?
+                .with_limits(local_limits);
             if !cfg.lazy {
                 backend.load().await?;
             } else {

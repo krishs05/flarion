@@ -149,6 +149,31 @@ pub fn record_kv_cache_lookup(
     }
 }
 
+/// Conversation state currently held in RAM, over all local models.
+pub fn set_saved_state_bytes(bytes: u64) {
+    metrics::gauge!("flarion_saved_state_bytes").set(bytes as f64);
+}
+
+/// A conversation was not kept because `saved_state_max_mb` was reached.
+pub fn record_saved_state_skipped() {
+    metrics::counter!("flarion_saved_state_skipped_total").increment(1);
+}
+
+/// End of a suspend: `resumed`, `recomputed`, `refused`, `client_gone`, `failed`.
+pub fn record_suspend(model_id: &str, outcome: &'static str) {
+    metrics::counter!(
+        "flarion_reply_suspends_total",
+        "model" => model_id.to_string(),
+        "outcome" => outcome,
+    )
+    .increment(1);
+}
+
+/// How long a suspended reply paused, both reloads included.
+pub fn record_suspended_seconds(seconds: f64) {
+    metrics::histogram!("flarion_reply_suspended_seconds").record(seconds);
+}
+
 /// GET /metrics handler — renders the current snapshot in Prometheus text format.
 pub async fn metrics_handler(State(handle): State<Arc<PrometheusHandle>>) -> Response {
     (StatusCode::OK, handle.render()).into_response()

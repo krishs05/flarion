@@ -2,6 +2,29 @@
 
 All notable changes to Flarion. Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow SemVer-ish pre-1.0 rules (minor = feature add, patch = fix).
 
+## Unreleased
+
+### Added
+
+- **Suspend and resume of running replies** (`suspend_replies`, off by default): when only a half-finished reply is in the way of another model, it pauses at a token boundary, frees its weights and context, and continues the same stream afterwards.
+- **`vram_wait_secs`**: wait for busy models instead of failing with 503.
+- **`saved_state_max_mb`**: one RAM budget for all saved conversations. It replaces the fixed 256 MB limit per snapshot, above which long chats were never cached. Conversations now also survive eviction and idle unloads.
+- **`cpu-dispatch` feature**: AVX-512 and AMX kernels, chosen at startup.
+- Speculative decoding while batching (`parallel_slots > 1`) and for sampled, grammar-constrained and penalized requests. Drafts grow up to 32 tokens while they are accepted.
+
+### Changed
+
+- VRAM estimates come from the GGUF header and include the KV cache, and eviction frees only the missing amount. The old `file size × 1.2` was far too low for large contexts, so models that seemed to fit may now evict others.
+- Requests without a `seed` use a random one instead of 0.
+- Chat templates render through a Jinja engine and always get exactly one BOS token.
+- llama-cpp-2 0.1.161.
+
+### Fixed
+
+- Stop sequences are found inside a token, and a partial one is no longer streamed.
+- Closing the connection stops prompt reading and non-streaming generation. The model counts as busy until the work has really ended.
+- A full KV cache in batching mode drops all idle conversations before it fails a request.
+
 ## 0.11.0 — 2026-04-19
 
 Completes the headless CLI surface and adds the branded splash banner and chat subcommand. No breaking changes from 0.10.0.
