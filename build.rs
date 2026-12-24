@@ -19,9 +19,14 @@ fn main() {
     let modules = PathBuf::from(
         env::var_os("DEP_LLAMA_BACKENDS_DIR").expect("llama-cpp-sys-2 exports its backends dir"),
     );
-    // OUT_DIR is <target>/<profile>/build/<pkg>/out
+    // OUT_DIR is <target>/<profile>/build/<pkg>-<hash>/out, and since Rust 1.100
+    // <target>/<profile>/build/<pkg>/<hash>/out.
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
-    let bin_dir = out.ancestors().nth(3).expect("OUT_DIR has a profile dir");
+    let bin_dir = out
+        .ancestors()
+        .find(|dir| dir.ends_with("build"))
+        .and_then(Path::parent)
+        .expect("OUT_DIR has a profile dir");
     copy_libraries(&modules, bin_dir);
     // The bindings place only `libllama.so -> libllama.so.0` here, without the
     // `.so.0` files the executable is linked against.
@@ -35,6 +40,26 @@ fn main() {
         }
     }
     assert!(found, "no lib or lib64 in {}", install_dir.display());
+    warn_if_unpatched(&modules);
+}
+
+/// llama.cpp from before the AMX patch stays in the target directory, because
+/// nothing tells cargo to build it again. Only a warning: outside this
+/// repository cargo does not read `.cargo/config.toml`, and that has to build.
+fn warn_if_unpatched(modules: &Path) {
+    const MARKER: &[u8] = b"flarion-amx-patch-1"; // set in patches/llama.cpp/mmq.cpp
+    let target = |key| env::var(key).unwrap_or_default();
+    if target("CARGO_CFG_TARGET_OS") != "linux" || target("CARGO_CFG_TARGET_ARCH") != "x86_64" {
+        return;
+    }
+    let patched = fs::read(modules.join("libggml-cpu-sapphirerapids.so"))
+        .is_ok_and(|module| module.windows(MARKER.len()).any(|w| w == MARKER));
+    if !patched {
+        println!(
+            "cargo:warning=AMX patch missing; run cargo clean -p llama-cpp-sys-2 \
+             (add --release for release builds) and build again from the repository"
+        );
+    }
 }
 
 /// Copy modules and the libraries' run-time names (`libllama.so.0`).
