@@ -69,6 +69,9 @@ jobs:
   audit:
     name: Audit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write # audit-check posts its report as a check run
     steps:
       - uses: actions/checkout@v4
       - uses: rustsec/audit-check@v2
