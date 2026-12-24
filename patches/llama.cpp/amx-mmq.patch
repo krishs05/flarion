@@ -1,0 +1,173 @@
+--- a/ggml/src/ggml-cpu/amx/mmq.cpp
++++ b/ggml/src/ggml-cpu/amx/mmq.cpp
+@@ -1,3 +1,5 @@
++// From llama.cpp (see LICENSE in this directory), changed by Flarion: every
++// change is marked with "flarion:" and listed in amx-mmq.patch.
+ #if defined(__GNUC__)
+ #pragma GCC diagnostic ignored "-Wpedantic"
+ #pragma GCC diagnostic ignored "-Wunused-local-typedefs"
+@@ -34,8 +36,27 @@
+ 
+ #if defined(__AMX_INT8__) && defined(__AVX512VNNI__)
+ 
++// flarion: build.rs looks for this text to tell whether a module is patched
++#if defined(__GNUC__)
++extern "C" {
++extern const char flarion_amx_patch[];
++__attribute__((used, visibility("default"))) const char flarion_amx_patch[] = "flarion-amx-patch-1";
++}
++#endif
++
+ namespace {
+ 
++// flarion: up to this many rows the AVX-512 row kernel beats AMX tiles
++constexpr int SMALL_M = 2;
++
++// flarion: fetch the tile after `tile` in the same column ahead of its use.
++// The kernels walk several columns at once and otherwise wait for memory.
++ALWAYS_INLINE void prefetch_next_tile(const char * tile, int tile_size) {
++    for (int offset = 0; offset < tile_size; offset += 64) {
++        _mm_prefetch(tile + tile_size + offset, _MM_HINT_T0);
++    }
++}
++
+ // Forced unrolling
+ template <int n>
+ struct Unroll {
+@@ -1624,6 +1645,7 @@
+             // step 1: accumultate the quants
+             __m512i acc = _mm512_setzero_si512();
+             const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
++            prefetch_next_tile(b_ptr, TILE_SIZE);
+             const char * b_qs  = b_ptr;
+             for (int k_group = 0; k_group < QK_K / 32; ++k_group) {
+                 __m512i vsum = _mm512_setzero_si512();
+@@ -1717,6 +1739,7 @@
+             // step 1: accumultate the quants
+             __m512i acc = _mm512_setzero_si512();
+             const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
++            prefetch_next_tile(b_ptr, TILE_SIZE);
+             const char * b_qs  = b_ptr;
+             const char * b_qh  = b_ptr + offset_qh;
+             for (int k_group = 0; k_group < QK_K / 32; ++k_group) {
+@@ -1823,6 +1846,7 @@
+             // accmulate the quants
+             __m512i acc = _mm512_setzero_si512();
+             const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
++            prefetch_next_tile(b_ptr, TILE_SIZE);
+             const char * b_qs = b_ptr;
+             const char * b_qh = b_ptr + offset_qh;
+             int mask = 0;
+@@ -1942,6 +1966,7 @@
+             // accmulate the quants
+             __m512i acc = _mm512_setzero_si512();
+             const char * b_ptr = B + PACKED_INDEX(col, i, KB, TILE_SIZE);
++            prefetch_next_tile(b_ptr, TILE_SIZE);
+             const char * b_qs = b_ptr;
+             int mask = 0;
+             for (int k_group = 0; k_group < QK_K / 32; ++k_group) {
+@@ -2205,6 +2230,12 @@
+ 
+     const int k_group_size = std::is_same<TB, block_q6_K>::value ? 16 : 32;
+     for (int i = 0; i < KB; ++i) {
++        // flarion: only for few rows. With more, the tile work dominates and
++        // prefetching costs prompt speed.
++        if (M <= TILE_M) {
++            prefetch_next_tile(B + PACKED_INDEX(0, i, KB, TILE_SIZE), TILE_SIZE);
++            prefetch_next_tile(B + PACKED_INDEX(1, i, KB, TILE_SIZE), TILE_SIZE);
++        }
+         // step 1: accumulate the quants across 8 groups, each group with 32
+         for (int k = 0; k < QK_K / k_group_size; ++k) {
+             GGML_DISPATCH_BOOL(k > 0, is_acc, [&] {
+@@ -2301,9 +2332,11 @@
+ }
+ 
+ // ne2 is passed explicitly to help compiler optimize repeated calls
++// flarion: the result is in bytes. A tensor with fewer batches than dst is
++// broadcast, its offset has to wrap around instead of running past its end.
+ inline int64_t ggml_batch_offset(const ggml_tensor * t, int64_t batch_idx, int64_t ne2) {
+-    const int64_t i2 = batch_idx % ne2;
+-    const int64_t i3 = batch_idx / ne2;
++    const int64_t i2 = (batch_idx % ne2) % t->ne[2];
++    const int64_t i3 = (batch_idx / ne2) % t->ne[3];
+     return i3 * t->nb[3] + i2 * t->nb[2];
+ }
+ 
+@@ -2371,9 +2404,10 @@
+                     int mb = remaining / NB;
+                     int nb = remaining % NB;
+ 
+-                    int64_t src0_offset = ggml_batch_offset(src0, batch_idx, ne2);
+-                    int64_t src1_offset = ggml_batch_offset(src1, batch_idx, ne2);
+-                    int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
++                    // flarion: added to typed pointers below, so count elements
++                    int64_t src0_offset = ggml_batch_offset(src0, batch_idx, ne2) / (int64_t) sizeof(type);
++                    int64_t src1_offset = ggml_batch_offset(src1, batch_idx, ne2) / (int64_t) sizeof(float);
++                    int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2) / (int64_t) sizeof(float);
+ 
+                     int mb_start = mb * BLOCK_M;
+                     int mb_size = std::min(BLOCK_M, M - mb_start);
+@@ -2393,7 +2427,7 @@
+                         case 0x42: LAUNCH_TINYGEMM_KERNEL_AVX(4, 2); break;
+                         case 0x44: LAUNCH_TINYGEMM_KERNEL_AVX(4, 4); break;
+                         case 0x46: LAUNCH_TINYGEMM_KERNEL_AVX(4, 6); break;
+-                        default: fprintf(stderr, "Unexpected block size!\n");
++                        default: GGML_ABORT("Unexpected block size!");
+                     }
+                 }
+             });
+@@ -2432,8 +2466,8 @@
+ 
+     ggml_barrier(params->threadpool);
+ 
+-    if (M == 1) {
+-        // MB = 1 and handle 8 tiles in each block
++    if (M <= SMALL_M) {
++        // handle 4 tiles in each block, row by row
+         constexpr int kTilesN = 4;
+         constexpr int BLOCK_N = TILE_N * kTilesN;
+         const int NB = div_up(N, BLOCK_N);
+@@ -2448,19 +2482,24 @@
+                     int nb = i % NB;
+ 
+                     int64_t src0_offset = ggml_batch_offset(src0, batch_idx, ne2);
+-                    int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
+-                    const char * wdata_batch = (const char *)wdata + batch_idx * row_size_A;
++                    // flarion: added to a float pointer below, so count floats
++                    int64_t dst_batch   = ggml_batch_offset(dst,  batch_idx, ne2) / (int64_t) sizeof(float);
+ 
+                     int nb_start = nb * BLOCK_N;
+                     int nb_size = std::min(BLOCK_N, N - nb_start); // 32, 64, 96
+ 
+-                    switch (nb_size) {
+-                        //case 160: LAUNCH_TINYGEMM_KERNEL_VNNI(160); break;
+-                        case 128: LAUNCH_TINYGEMM_KERNEL_VNNI(128); break;
+-                        case 96: LAUNCH_TINYGEMM_KERNEL_VNNI(96); break;
+-                        case 64: LAUNCH_TINYGEMM_KERNEL_VNNI(64); break;
+-                        case 32: LAUNCH_TINYGEMM_KERNEL_VNNI(32); break;
+-                        default: fprintf(stderr, "Unexpected n block size!\n");
++                    for (int m = 0; m < M; ++m) {
++                        const char * wdata_batch = (const char *)wdata + ((int64_t) batch_idx * M + m) * row_size_A;
++                        const int64_t dst_offset = dst_batch + (int64_t) m * ldc;
++
++                        switch (nb_size) {
++                            //case 160: LAUNCH_TINYGEMM_KERNEL_VNNI(160); break;
++                            case 128: LAUNCH_TINYGEMM_KERNEL_VNNI(128); break;
++                            case 96: LAUNCH_TINYGEMM_KERNEL_VNNI(96); break;
++                            case 64: LAUNCH_TINYGEMM_KERNEL_VNNI(64); break;
++                            case 32: LAUNCH_TINYGEMM_KERNEL_VNNI(32); break;
++                            default: GGML_ABORT("Unexpected n block size!");
++                        }
+                     }
+                 }
+             });
+@@ -2490,7 +2529,8 @@
+                 int nb = remaining % NB;
+ 
+                 int64_t src0_offset = ggml_batch_offset(src0, batch_idx, ne2);
+-                int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2);
++                // flarion: added to a float pointer below, so count floats
++                int64_t dst_offset  = ggml_batch_offset(dst,  batch_idx, ne2) / (int64_t) sizeof(float);
+                 const char * wdata_batch = (const char *)wdata + batch_idx * M * row_size_A;
+ 
+                 int mb_start = mb * BLOCK_M;

@@ -2,3 +2,8 @@
 CUDA_PATH = "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2"
 CUDA_PATH_V13_2 = "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2"
 CUDAToolkit_ROOT = "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2"
+# Swaps one llama.cpp source file for the patched copy in patches/llama.cpp.
+CMAKE_PROJECT_INCLUDE = { value = "patches/llama.cpp/overlay.cmake", relative = true }
+# Raise this number whenever patches/llama.cpp changes: it makes cargo build
+# llama.cpp again.
+GGML_FLARION_PATCH = "1"

@@ -10,6 +10,7 @@ All notable changes to Flarion. Format loosely follows [Keep a Changelog](https:
 - **`vram_wait_secs`**: wait for busy models instead of failing with 503.
 - **`saved_state_max_mb`**: one RAM budget for all saved conversations. It replaces the fixed 256 MB limit per snapshot, above which long chats were never cached. Conversations now also survive eviction and idle unloads.
 - **`cpu-dispatch` feature**: AVX-512 and AMX kernels, chosen at startup.
+- **Faster AMX decode**: builds from this repository patch llama.cpp's AMX kernels (`patches/llama.cpp`, see README). A single reply on Qwen3-1.7B Q4_K_M went from 13.4 to 22.6 tok/s on a virtualized 4-core Xeon, with unchanged prompt speed. No effect on CPUs without AMX. Existing checkouts need `cargo clean --release -p llama-cpp-sys-2` once.
 - Speculative decoding while batching (`parallel_slots > 1`) and for sampled, grammar-constrained and penalized requests. Drafts grow up to 32 tokens while they are accepted.
 - **Tool calling** for local models, OpenAI-compatible upstreams and Anthropic, streaming included.
 - `stop` as a string, content part lists, `null` for defaults, `max_completion_tokens`, `frequency_penalty`, `presence_penalty`, the `developer` role and `stream_options.include_usage`.
@@ -24,6 +25,8 @@ All notable changes to Flarion. Format loosely follows [Keep a Changelog](https:
 
 ### Fixed
 
+- Two requests at once to a hybrid model such as LFM2 crashed the server on CPUs with AMX.
+- `cpu-dispatch` builds failed with Rust 1.100 and newer, which changed the layout of the target directory.
 - Stop sequences are found inside a token, and a partial one is no longer streamed.
 - Closing the connection stops prompt reading and non-streaming generation. The model counts as busy until the work has really ended.
 - A full KV cache in batching mode drops all idle conversations before it fails a request.
