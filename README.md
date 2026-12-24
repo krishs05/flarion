@@ -499,6 +499,7 @@ With `parallel_slots > 1` all replies of a model pause and continue together:
 - Prompts that are still being read pause too, and new requests that arrive during the pause wait until the model is back.
 - One request with a grammar keeps the whole model running until that request is done.
 - The state of all slots moves to RAM as one block, in which a prompt prefix shared between slots is stored once. It has to fit into `saved_state_max_mb`; if it does not, cached conversations of idle slots are dropped first.
+- A paused model takes the memory back only when it has something to compute. A reply whose client has stopped reading does not count; it continues once the client reads again.
 - Every reply continues correctly from the same token, but batched output is not guaranteed to be bit-identical between runs, paused or not.
 
 ## Metrics

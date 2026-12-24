@@ -1816,10 +1816,18 @@ impl ModelAdapter for LlamaAdapter {
                 }
             }
 
-            // While suspended: wait until the memory is back, or nobody needs
-            // the model any more.
+            // While suspended: wait until the memory is back, or the model would
+            // have nothing to do.
             if self.state.is_none() {
-                let loaded = if anyone_needs_model(&slots, &pending) {
+                drop_abandoned(&mut pending);
+                let unfinished = !pending.is_empty() || slots.iter().any(BatchSlot::needs_model);
+                let loaded = if has_work_for_model(&slots, &pending)
+                    // Reserved while the last work went away. Load, so that the
+                    // memory can be taken from this model again.
+                    || self.gate.is_returned()
+                    // Shutting down: ends the unfinished ones with an error.
+                    || (self.gate.is_closed() && unfinished)
+                {
                     self.ensure_loaded(config, &mut || {
                         for slot in &mut slots {
                             slot.drain_outbox();
@@ -1834,7 +1842,7 @@ impl ModelAdapter for LlamaAdapter {
                             &mut cmd_closed,
                         );
                         drop_abandoned(&mut pending);
-                        !anyone_needs_model(&slots, &pending)
+                        !has_work_for_model(&slots, &pending)
                     })
                 } else {
                     Ok(false)
@@ -1846,11 +1854,13 @@ impl ModelAdapter for LlamaAdapter {
                         }
                     }
                     Ok(false) => {
-                        if paused.as_mut().is_some_and(|p| p.since.take().is_some()) {
+                        if !slots.iter().any(BatchSlot::needs_model)
+                            && paused.as_mut().is_some_and(|p| p.since.take().is_some())
+                        {
                             crate::metrics::record_suspend(&config.id, "client_gone");
                         }
                         if slots.iter().any(|s| !s.outbox.is_empty()) {
-                            // Finished replies whose clients read slowly.
+                            // Replies whose clients read slowly.
                             std::thread::sleep(Duration::from_millis(1));
                         }
                         continue;
@@ -2341,6 +2351,12 @@ impl BatchSlot {
         )
     }
 
+    /// Whether the model could compute something for this slot now. A running
+    /// reply gets no new token until its client has read the ones before.
+    fn is_runnable(&self) -> bool {
+        self.needs_model() && self.outbox.is_empty()
+    }
+
     /// Whether the request in this slot still needs a grammar. `None` when idle.
     fn uses_grammar(&self) -> Option<bool> {
         match &self.phase {
@@ -2582,9 +2598,12 @@ impl BatchSlot {
     }
 }
 
-/// Whether some request still needs the model to compute something.
-fn anyone_needs_model(slots: &[BatchSlot], pending: &VecDeque<WorkerCommand>) -> bool {
-    !pending.is_empty() || slots.iter().any(BatchSlot::needs_model)
+/// Whether a loaded model would have something to compute. A waiting request
+/// counts only if a slot is free for it.
+fn has_work_for_model(slots: &[BatchSlot], pending: &VecDeque<WorkerCommand>) -> bool {
+    slots
+        .iter()
+        .any(|s| s.is_runnable() || (matches!(s.phase, SlotPhase::Idle) && !pending.is_empty()))
 }
 
 fn queue_command(
@@ -4045,6 +4064,27 @@ mod perf_helper_tests {
                 assert!(slot.needs_model());
             }
         }
+        // A reply that its client does not read is unfinished, but the model
+        // can do nothing for it. A waiting request needs a free slot.
+        let none = VecDeque::new();
+        let waiting = VecDeque::from([WorkerCommand::Shutdown {
+            ack: tokio::sync::oneshot::channel().0,
+        }]);
+        let mut unread = decode(false);
+        unread.outbox.push_back(batch_token_chunk("", 0, "", "x"));
+        assert!(unread.needs_model() && !unread.is_runnable());
+        assert!(decode(false).is_runnable() && prefill(false).is_runnable());
+        assert!(!finishing.is_runnable());
+        let mut slots = vec![unread, finishing];
+        assert!(!has_work_for_model(&slots, &none));
+        assert!(!has_work_for_model(&slots, &waiting), "no slot is free");
+        slots.push(slot_in(SlotPhase::Idle));
+        assert!(!has_work_for_model(&slots, &none));
+        assert!(has_work_for_model(&slots, &waiting));
+        slots.push(decode(false));
+        assert!(has_work_for_model(&slots, &none));
+        let finishing = slots.swap_remove(1);
+
         // Only delivering, or next to a running reply: both may pause.
         let can_pause = |slots: &[BatchSlot]| {
             can_pause_slots(false, slots.iter().filter_map(BatchSlot::uses_grammar))

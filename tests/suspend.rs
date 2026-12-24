@@ -226,7 +226,13 @@ impl Slots {
         self.start_with(prompt, max_tokens, serde_json::json!({}))
     }
 
-    fn start_with(&self, prompt: &str, max_tokens: u32, extra: serde_json::Value) -> Running {
+    /// To "a", with the system prompt all of these tests share.
+    fn request(
+        &self,
+        prompt: &str,
+        max_tokens: u32,
+        extra: serde_json::Value,
+    ) -> ChatCompletionRequest {
         let mut body = serde_json::json!({
             "model": self.a,
             "messages": [
@@ -239,7 +245,11 @@ impl Slots {
         body.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let request = serde_json::from_value(body).unwrap();
+        serde_json::from_value(body).unwrap()
+    }
+
+    fn start_with(&self, prompt: &str, max_tokens: u32, extra: serde_json::Value) -> Running {
+        let request = self.request(prompt, max_tokens, extra);
         let a = self.registry.get(&self.a).unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(256);
         let (leave, mut left) = tokio::sync::oneshot::channel::<()>();
@@ -595,6 +605,113 @@ async fn replies_are_read_again_when_their_state_is_rejected() {
         got.assert_counts(from);
     }
     assert_eq!(t.log("outcome=\"recomputed\"").len(), 1);
+}
+
+/// A request to "a" whose client takes nothing until `read_all`. The channel
+/// holds one chunk, so the reply soon waits for it.
+struct Unread {
+    rx: tokio::sync::mpsc::Receiver<flarion::api::types::ChatCompletionChunk>,
+    task: tokio::task::JoinHandle<Result<(), flarion::error::EngineError>>,
+}
+
+impl Unread {
+    fn new(t: &Slots, prompt: &str, max_tokens: u32) -> Self {
+        let a = t.registry.get(&t.a).unwrap();
+        let request = t.request(prompt, max_tokens, serde_json::json!({}));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(async move { a.chat_completion_stream(request, tx).await });
+        Self { rx, task }
+    }
+
+    async fn read_all(mut self) -> Got {
+        let mut got = Got::default();
+        while let Some(chunk) = self.rx.recv().await {
+            got.tokens = chunk.usage.map_or(got.tokens, |u| u.completion_tokens);
+            for choice in chunk.choices {
+                got.finished.extend(choice.finish_reason);
+                got.text.extend(choice.delta.content);
+            }
+        }
+        got.error = self.task.await.unwrap().err().map(|e| e.to_string());
+        got
+    }
+}
+
+/// A reply of "b" that takes several times the minimum run time.
+async fn long_answer_of_b(t: &Slots) {
+    let b = t.registry.get("b").unwrap();
+    let answer = b.chat_completion(request("b", &count_prompt(101), 400, 0.0));
+    let answer = tokio::time::timeout(Duration::from_secs(60), answer)
+        .await
+        .expect("\"b\" hangs");
+    assert_eq!(answer.unwrap().usage.completion_tokens, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_reply_nobody_reads_does_not_take_the_memory_back() {
+    let Ok(path) = std::env::var("FLARION_TEST_GGUF") else {
+        return;
+    };
+    let t = Slots::new("finished-unread", &path, 3, "").await;
+    let a = t.registry.get(&t.a).unwrap();
+    let unread = Unread::new(&t, "Say hello.", 1);
+    wait_for("admitted", || t.log("KV prefix lookup").len() == 1).await;
+    long_answer_of_b(&t).await;
+    assert!(a.is_suspended());
+    assert!(t.log("replies continue").is_empty());
+
+    // The model comes back for a request that needs it.
+    let got = t.count(101, 60).task.await.unwrap();
+    got.assert_complete(60);
+    got.assert_counts(101);
+    assert!(!unread.task.is_finished());
+    unread.read_all().await.assert_complete(1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_replies_nobody_reads_do_not_take_the_memory_back() {
+    let Ok(path) = std::env::var("FLARION_TEST_GGUF") else {
+        return;
+    };
+    let t = Slots::new("running-unread", &path, 2, "").await;
+    let a = t.registry.get(&t.a).unwrap();
+    let unread = [501, 301].map(|from| Unread::new(&t, &count_prompt(from), 200));
+    wait_for("admitted", || t.log("KV prefix lookup").len() == 2).await;
+    // Both slots are taken, so the model could do nothing for this one either.
+    let waiting = t.count(101, 200);
+    long_answer_of_b(&t).await;
+    assert!(a.is_suspended());
+    assert_eq!(t.log("replies suspended").len(), 1);
+
+    let [first, second] = unread.map(|u| tokio::spawn(u.read_all()));
+    for (reply, from) in [(first, 501), (second, 301), (waiting.task, 101)] {
+        let got = reply.await.unwrap();
+        got.assert_complete(200);
+        got.assert_counts(from);
+    }
+    assert_eq!(t.log("replies suspended").len(), 1);
+    assert_eq!(t.log("outcome=\"resumed\"").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_during_the_pause_ends_a_reply_nobody_reads() {
+    let Ok(path) = std::env::var("FLARION_TEST_GGUF") else {
+        return;
+    };
+    let t = Slots::new("shutdown-unread", &path, 2, "").await;
+    let unread = Unread::new(&t, &count_prompt(501), 200);
+    wait_for("admitted", || t.log("KV prefix lookup").len() == 1).await;
+    let b = t.ask_b();
+    t.until_suspended().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = std::time::Instant::now();
+    let a = t.registry.get(&t.a).unwrap();
+    a.shutdown(Duration::from_secs(20)).await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let got = unread.read_all().await;
+    assert!(got.finished.is_empty());
+    assert!(got.error.unwrap().contains("shutting down"));
+    b.await.unwrap();
 }
 
 /// Recurrent state is saved with the rest. Needs a hybrid model such as LFM2:

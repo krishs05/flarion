@@ -225,6 +225,8 @@ pub(super) struct SuspendGate {
     scheduler: Notify,
     /// Mirrors `Phase::Requested`, so the token loop needs no lock.
     requested: AtomicBool,
+    /// The worker is inside `wait_for_resume`, so it has something to compute.
+    wanted: AtomicBool,
     resident_since: Mutex<Instant>,
 }
 
@@ -235,6 +237,7 @@ impl SuspendGate {
             worker: Condvar::new(),
             scheduler: Notify::new(),
             requested: AtomicBool::new(false),
+            wanted: AtomicBool::new(false),
             resident_since: Mutex::new(Instant::now()),
         })
     }
@@ -296,6 +299,11 @@ impl SuspendGate {
         matches!(*self.lock(), Phase::Suspended | Phase::Resume(_))
     }
 
+    /// The scheduler gave the memory back and the worker has not taken it yet.
+    pub(super) fn is_returned(&self) -> bool {
+        matches!(*self.lock(), Phase::Resume(_))
+    }
+
     pub(super) fn confirm_suspended(&self) {
         self.set(Phase::Suspended);
     }
@@ -317,7 +325,15 @@ impl SuspendGate {
     }
 
     /// Block until the memory is back, the client left or the worker must stop.
+    /// Only meanwhile does the scheduler try to get the memory back.
     pub(super) fn wait_for_resume(&self, client_gone: &mut dyn FnMut() -> bool) -> Wake {
+        self.wanted.store(true, Ordering::Release);
+        let wake = self.wait_for_wake(client_gone);
+        self.wanted.store(false, Ordering::Release);
+        wake
+    }
+
+    fn wait_for_wake(&self, client_gone: &mut dyn FnMut() -> bool) -> Wake {
         let mut guard = self.lock();
         loop {
             match &*guard {
@@ -356,6 +372,12 @@ impl SuspendGate {
 
     pub(super) fn is_suspended(&self) -> bool {
         matches!(*self.lock(), Phase::Suspended)
+    }
+
+    /// Whether the suspended worker could go on if it had its memory. It could
+    /// not while all that is left waits for clients to read.
+    pub(super) fn wants_memory(&self) -> bool {
+        self.wanted.load(Ordering::Acquire)
     }
 
     /// Ask the worker to give up its memory. `false` means it did not: the
@@ -580,6 +602,31 @@ mod tests {
             Wake::Resume(LoadArgs { main_gpu: 1, .. })
         ));
         assert!(!gate.is_handed_over());
+    }
+
+    #[test]
+    fn memory_is_wanted_only_while_the_worker_waits_for_it() {
+        let gate = SuspendGate::new();
+        gate.confirm_suspended();
+        assert!(!gate.wants_memory());
+        let mut wanted = false;
+        let wake = gate.wait_for_resume(&mut || {
+            wanted = gate.wants_memory();
+            true
+        });
+        assert!(matches!(wake, Wake::ClientGone));
+        assert!(wanted);
+        assert!(!gate.wants_memory(), "nothing left to compute");
+
+        // The memory was on its way when the need ended.
+        assert!(!gate.is_returned());
+        assert!(gate.resume(args()));
+        assert!(gate.is_returned());
+        assert!(matches!(
+            gate.wait_for_resume(&mut || true),
+            Wake::Resume(_)
+        ));
+        assert!(!gate.is_returned() && !gate.wants_memory());
     }
 
     #[test]

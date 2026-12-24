@@ -559,10 +559,16 @@ impl LlamaBackend {
                 }
                 continue;
             }
+            // Do not take the memory from the other model for a reply that only
+            // waits for its client to read.
+            if !gate.wants_memory() {
+                tokio::time::sleep(VRAM_POLL_INTERVAL).await;
+                continue;
+            }
             // Suspending the other model in turn needs its own minimum run, so
             // two busy models alternate instead of thrashing.
             let coordinator = self.load_coordinator.lock().await;
-            if !gate.is_suspended() || self.in_flight.load(Ordering::Acquire) == 0 {
+            if !gate.wants_memory() || self.in_flight.load(Ordering::Acquire) == 0 {
                 continue; // The client left while we waited for the lock.
             }
             if self.try_reserve_with_eviction().await.is_ok() {
