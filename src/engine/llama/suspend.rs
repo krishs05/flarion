@@ -5,6 +5,9 @@
 //! frees context and weights, and waits. B loads and answers. A then loads
 //! again and continues the same reply. The request, its sampler and its open
 //! stream never leave A's worker thread, so the client only sees a pause.
+//!
+//! With parallel slots all replies pause and continue together, and the KV
+//! state of all slots moves as one block.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,6 +52,7 @@ pub struct StateBudget {
     used: AtomicU64,
     /// Conversations of models that are not loaded, longest unloaded first.
     parked: Mutex<Vec<Weak<Mutex<Option<Carried>>>>>,
+    reject_restores: AtomicBool,
 }
 
 impl StateBudget {
@@ -57,7 +61,19 @@ impl StateBudget {
             max: max_mb.saturating_mul(1024 * 1024),
             used: AtomicU64::new(0),
             parked: Mutex::new(Vec::new()),
+            reject_restores: AtomicBool::new(false),
         })
+    }
+
+    /// For tests: act as if llama.cpp rejected every saved slot state, which
+    /// cannot be provoked from outside.
+    #[doc(hidden)]
+    pub fn reject_restores(&self) {
+        self.reject_restores.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn rejects_restores(&self) -> bool {
+        self.reject_restores.load(Ordering::Relaxed)
     }
 
     /// Leave `carried` in `slot` for the next load. Until then `reclaim` may
@@ -70,18 +86,22 @@ impl StateBudget {
         parked.push(this);
     }
 
-    /// Drop the oldest conversation of a model that is not loaded, so that
-    /// models nobody uses any more cannot fill the budget. `false` if there
-    /// is none.
+    /// Drop the oldest conversation (or the whole slot state) of a model that
+    /// is not loaded, so that models nobody uses any more cannot fill the
+    /// budget. `false` if there is none.
     pub(super) fn reclaim(&self) -> bool {
         let mut parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
         while let Some(slot) = parked.first() {
             if let Some(slot) = slot.upgrade()
                 && let Some(carried) = &mut *slot.lock().unwrap_or_else(PoisonError::into_inner)
-                && !carried.seqs.is_empty()
             {
-                carried.seqs.remove(0);
-                return true;
+                if !carried.seqs.is_empty() {
+                    carried.seqs.remove(0);
+                    return true;
+                }
+                if carried.pool.take().is_some() {
+                    return true;
+                }
             }
             parked.remove(0);
         }
@@ -127,6 +147,16 @@ pub(super) struct SavedSeq {
     pub(super) _permit: Option<StatePermit>,
 }
 
+/// KV state of all parallel slots, in RAM. One block instead of one per slot,
+/// because slots share the cells of a common prefix: those are stored once and
+/// are still shared after the restore.
+pub(super) struct SavedPool {
+    /// Tokens and time of last use, per slot.
+    pub(super) slots: Vec<(Vec<LlamaToken>, u64)>,
+    pub(super) data: Vec<u8>,
+    pub(super) _permit: Option<StatePermit>,
+}
+
 /// Identifies the file a state was computed with. State from other weights
 /// would import without an error and produce garbage.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -150,6 +180,8 @@ pub(super) struct Carried {
     pub(super) file: Option<FileId>,
     /// Least recently used first.
     pub(super) seqs: Vec<SavedSeq>,
+    /// Instead of `seqs`, if the model was unloaded while it was suspended.
+    pub(super) pool: Option<SavedPool>,
     pub(super) ngram_pool: NgramPool,
 }
 
@@ -382,6 +414,44 @@ impl SuspendGate {
     }
 }
 
+/// Tells the gate whether the slots could be suspended, but only when that
+/// changes: `enter_reply` would erase a request made since the last call.
+pub(super) struct SlotsGate {
+    gate: Arc<SuspendGate>,
+    open: bool,
+}
+
+impl SlotsGate {
+    pub(super) fn new(gate: Arc<SuspendGate>) -> Self {
+        Self { gate, open: false }
+    }
+
+    pub(super) fn set(&mut self, suspendable: bool) {
+        if suspendable == self.open {
+            return;
+        }
+        self.open = suspendable;
+        if suspendable {
+            self.gate.enter_reply();
+        } else {
+            self.gate.leave_reply();
+        }
+    }
+}
+
+/// Whether all slots can pause together. `busy` has one entry per slot that is
+/// not idle: whether it still needs its grammar, which points into the model.
+pub(super) fn can_pause_slots(refused: bool, busy: impl IntoIterator<Item = bool>) -> bool {
+    let mut any = false;
+    for uses_grammar in busy {
+        if uses_grammar {
+            return false;
+        }
+        any = true;
+    }
+    any && !refused
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +595,7 @@ mod tests {
                     _permit: Some(budget.reserve(quarter).unwrap()),
                 })
                 .collect(),
+            pool: None,
             ngram_pool: NgramPool::new(0),
         };
         let left = |slot: &CarrySlot| slot.lock().unwrap().as_ref().map_or(0, |c| c.seqs.len());
@@ -538,5 +609,82 @@ mod tests {
         assert!(budget.reserve(quarter).is_some());
         assert!(budget.reclaim() && budget.reclaim() && budget.reclaim());
         assert!(!budget.reclaim());
+    }
+
+    #[test]
+    fn a_parked_pool_is_reclaimed_after_the_conversations() {
+        let budget = StateBudget::new(1);
+        let half = 512 * 1024;
+        let slot = CarrySlot::default();
+        budget.park(
+            &slot,
+            Carried {
+                file: None,
+                seqs: vec![SavedSeq {
+                    tokens: Vec::new(),
+                    data: Vec::new(),
+                    _permit: budget.reserve(half),
+                }],
+                pool: Some(SavedPool {
+                    slots: Vec::new(),
+                    data: Vec::new(),
+                    _permit: budget.reserve(half),
+                }),
+                ngram_pool: NgramPool::new(0),
+            },
+        );
+        let left = || {
+            let slot = slot.lock().unwrap();
+            let carried = slot.as_ref().unwrap();
+            (carried.seqs.len(), carried.pool.is_some())
+        };
+        assert!(budget.reserve(1).is_none());
+        assert!(budget.reclaim());
+        assert_eq!(left(), (0, true));
+        assert!(budget.reserve(half + 1).is_none());
+        assert!(budget.reclaim());
+        assert_eq!(left(), (0, false));
+        assert!(budget.reserve(2 * half).is_some(), "both permits are back");
+        assert!(!budget.reclaim());
+    }
+
+    #[test]
+    fn slots_pause_only_while_a_reply_runs_and_none_uses_a_grammar() {
+        assert!(!can_pause_slots(false, []), "all idle");
+        assert!(can_pause_slots(false, [false]));
+        assert!(can_pause_slots(false, [false, false]));
+        assert!(!can_pause_slots(false, [false, true]));
+        assert!(!can_pause_slots(false, [true]));
+        assert!(!can_pause_slots(true, [false]), "did not fit before");
+    }
+
+    #[tokio::test]
+    async fn a_request_survives_repeated_updates_of_the_slots() {
+        let gate = SuspendGate::new();
+        let mut slots = SlotsGate::new(gate.clone());
+        slots.set(true);
+        let request = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.request_suspend(LONG).await }
+        });
+        while !matches!(*gate.lock(), Phase::Requested) {
+            tokio::task::yield_now().await;
+        }
+        slots.set(true); // the next step, nothing changed
+        assert!(gate.begin_suspend(), "the request is still there");
+        gate.confirm_suspended();
+        assert!(request.await.unwrap());
+
+        slots.set(false);
+        assert!(gate.is_suspended(), "the memory stays handed over");
+        assert!(gate.resume(args()));
+        assert!(matches!(
+            gate.wait_for_resume(&mut || false),
+            Wake::Resume(_)
+        ));
+        slots.set(true);
+        assert!(gate.can_suspend(Duration::ZERO), "can be suspended again");
+        slots.set(false);
+        assert!(!gate.can_suspend(Duration::ZERO));
     }
 }

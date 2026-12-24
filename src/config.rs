@@ -215,9 +215,11 @@ pub struct ServerConfig {
     #[serde(default)]
     pub keep_alive_secs: Option<u64>,
 
-    /// When only a half-finished reply of another model is in the way of a
-    /// load, pause that reply, run the new request, then continue the same
-    /// reply. Needs a VRAM budget and `parallel_slots = 1`. Default false.
+    /// When only half-finished replies of another model are in the way of a
+    /// load, pause them, run the new request, then continue the same replies.
+    /// Needs a VRAM budget. With `parallel_slots > 1` all replies of a model
+    /// pause together, and none of them while one uses a grammar
+    /// (`response_format` or a forced tool call). Default false.
     #[serde(default)]
     pub suspend_replies: bool,
     /// How long a model runs before it can be suspended (default 10, at least 1).

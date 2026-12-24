@@ -28,7 +28,8 @@ use super::protocol::{InFlightGuard, WorkerCommand};
 use super::reply_text::ReplyText;
 use super::sampling::{Sampler, build_sampler};
 use super::suspend::{
-    Carried, CarrySlot, FileId, LoadArgs, LocalLimits, SavedSeq, SuspendGate, Wake,
+    Carried, CarrySlot, FileId, LoadArgs, LocalLimits, SavedPool, SavedSeq, SlotsGate, SuspendGate,
+    Wake, can_pause_slots,
 };
 use super::template::PromptFormatter;
 
@@ -1024,6 +1025,70 @@ impl LlamaState {
         Self::save_seq(ctx, 0, cached_tokens, limits, || prefix_cache.drop_oldest())
     }
 
+    /// Copy the KV state of all slots to RAM, giving up the conversations of
+    /// idle slots (oldest first) if the budget needs it. `None` if it does not
+    /// fit even then. Takes the tokens out of `slots`.
+    fn save_pool(
+        ctx: &mut LlamaContext<'_>,
+        slots: &mut [BatchSlot],
+        limits: &LocalLimits,
+    ) -> Option<SavedPool> {
+        let (size, permit) = loop {
+            let size = ctx.get_state_size();
+            if size == 0 {
+                return None;
+            }
+            if let Some(permit) = limits.saved_state.reserve(size) {
+                break (size, permit);
+            }
+            if limits.saved_state.reclaim() {
+                continue;
+            }
+            let Some(oldest) = slots
+                .iter_mut()
+                .filter(|s| matches!(s.phase, SlotPhase::Idle) && !s.tokens.is_empty())
+                .min_by_key(|s| s.last_used_tick)
+            else {
+                crate::metrics::record_saved_state_skipped();
+                debug!(
+                    size_mb = size / (1024 * 1024),
+                    "replies not suspended: saved_state_max_mb reached"
+                );
+                return None;
+            };
+            let _ = ctx.clear_kv_cache_seq(Some(oldest.seq_id as u32), None, None);
+            oldest.tokens.clear();
+        };
+        let mut data = vec![0u8; size];
+        // SAFETY: `data` has the size reported for the state, which nothing
+        // changed since.
+        let written = unsafe { ctx.copy_state_data(data.as_mut_ptr()) };
+        if written == 0 || written > size {
+            return None;
+        }
+        data.truncate(written);
+        Some(SavedPool {
+            slots: slots
+                .iter_mut()
+                .map(|s| (std::mem::take(&mut s.tokens), s.last_used_tick))
+                .collect(),
+            data,
+            _permit: Some(permit),
+        })
+    }
+
+    /// Put back what `save_pool` saved. `false` leaves an empty KV cache.
+    fn restore_pool(ctx: &mut LlamaContext<'_>, data: &[u8], limits: &LocalLimits) -> bool {
+        // SAFETY: only blocks made by `save_pool` in this process get here, and
+        // only for the same model file and configuration.
+        let ok = !limits.saved_state.rejects_restores()
+            && unsafe { ctx.set_state_data(data) } == data.len();
+        if !ok {
+            ctx.clear_kv_cache();
+        }
+        ok
+    }
+
     fn restore_snapshot(&mut self, snap: SavedSeq) -> bool {
         let flags = LlamaStateSeqFlags::empty();
         self.ctx.clear_kv_cache();
@@ -1081,6 +1146,7 @@ impl LlamaAdapter {
         let carried = Carried {
             file: self.file,
             seqs: state.prefix_cache.drain().collect(),
+            pool: None,
             ngram_pool: std::mem::replace(&mut state.ngram_pool, NgramPool::new(0)),
         };
         self.limits.saved_state.park(&self.carry, carried);
@@ -1095,6 +1161,9 @@ impl LlamaAdapter {
     ) -> Result<bool, EngineError> {
         if self.state.is_some() {
             return Ok(true);
+        }
+        if self.gate.is_closed() {
+            return Err(EngineError::BackendDraining);
         }
         let args = if self.gate.is_handed_over() {
             match self.gate.wait_for_resume(client_gone) {
@@ -1192,6 +1261,88 @@ impl LlamaAdapter {
         );
         self.gate.enter_reply();
         Ok(true)
+    }
+}
+
+/// All slots while another model uses the memory.
+struct PausedSlots {
+    pool: SavedPool,
+    file: Option<FileId>,
+    /// Start of the pause. `None` once nobody waits for its end any more.
+    since: Option<Instant>,
+}
+
+impl LlamaAdapter {
+    /// Give the memory of a batching model to another one. `None` if the state
+    /// is too large to keep: then the replies run on.
+    fn suspend_slots(
+        &mut self,
+        config: &ModelConfig,
+        slots: &mut [BatchSlot],
+        slots_gate: &mut SlotsGate,
+    ) -> Option<PausedSlots> {
+        let state = self.state.as_mut().expect("running slots have a model");
+        let started = Instant::now();
+        let Some(pool) = LlamaState::save_pool(&mut state.ctx, slots, &self.limits) else {
+            slots_gate.set(false);
+            crate::metrics::record_suspend(&config.id, "refused");
+            return None;
+        };
+        let save_ms = started.elapsed().as_millis() as u64;
+        self.state = None;
+        self.gate.confirm_suspended();
+        slots_gate.set(false);
+        info!(
+            model_id = %config.id,
+            replies = slots.iter().filter(|s| !matches!(s.phase, SlotPhase::Idle)).count(),
+            tokens = pool.slots.iter().map(|(t, _)| t.len()).sum::<usize>(),
+            saved_mb = pool.data.len() / (1024 * 1024),
+            save_ms,
+            "replies suspended"
+        );
+        Some(PausedSlots {
+            pool,
+            file: self.file,
+            since: Some(started),
+        })
+    }
+
+    /// The model is loaded again: continue where `suspend_slots` stopped.
+    fn resume_slots(&mut self, config: &ModelConfig, paused: PausedSlots, slots: &mut [BatchSlot]) {
+        let PausedSlots { pool, file, since } = paused;
+        let started = Instant::now();
+        let ctx = &mut self.state.as_mut().expect("just loaded").ctx;
+        let outcome = if self.file != file {
+            for slot in slots.iter_mut().filter(|s| s.needs_model()) {
+                slot.fail(EngineError::InferenceFailed(
+                    "the model file changed while the reply was suspended".into(),
+                ));
+            }
+            "failed"
+        } else if LlamaState::restore_pool(ctx, &pool.data, &self.limits) {
+            for (slot, (tokens, _)) in slots.iter_mut().zip(pool.slots) {
+                slot.tokens = tokens;
+            }
+            "resumed"
+        } else {
+            warn!(model_id = %config.id, "saved state was rejected; reading the conversations again");
+            for (slot, (tokens, _)) in slots.iter_mut().zip(pool.slots) {
+                slot.read_again(tokens);
+            }
+            "recomputed"
+        };
+        let Some(since) = since else {
+            return; // Counted when the last client left.
+        };
+        crate::metrics::record_suspend(&config.id, outcome);
+        crate::metrics::record_suspended_seconds(since.elapsed().as_secs_f64());
+        info!(
+            model_id = %config.id,
+            outcome,
+            restore_ms = started.elapsed().as_millis() as u64,
+            paused_ms = since.elapsed().as_millis() as u64,
+            "replies continue"
+        );
     }
 }
 
@@ -1525,24 +1676,22 @@ impl ModelAdapter for LlamaAdapter {
             .ok_or_else(|| EngineError::InferenceFailed("model not loaded".into()))?;
 
         let context_size = config.context_size.max(1) as usize;
-        let LlamaState {
-            ctx,
-            ngram_pool,
-            batch,
-            batch_capacity,
-            piece_bytes,
-            piece_buf,
-            model,
-            formatter,
-            ..
-        } = state;
-        let batch_cap = *batch_capacity;
+        let batch_cap = state.batch_capacity;
+        // The model may be suspended and loaded again. What outlives that is
+        // kept here, not in `self.state`.
+        let mut ngram_pool = std::mem::replace(&mut state.ngram_pool, NgramPool::new(0));
 
         let mut slots: Vec<BatchSlot> = (0..n_slots).map(|i| BatchSlot::new(i as i32)).collect();
         let mut pending: VecDeque<WorkerCommand> = VecDeque::new();
         let mut shutdown_ack: Option<tokio::sync::oneshot::Sender<()>> = None;
         let mut cmd_closed = false;
         let mut tick: u64 = 0;
+        let mut paused: Option<PausedSlots> = None;
+        let mut slots_gate = SlotsGate::new(self.gate.clone());
+        // The state did not fit in RAM. Worth another try once a request comes
+        // or goes.
+        let mut suspend_refused = false;
+        let mut last_running = 0;
 
         let mut slot_idle_flags: Vec<bool> = Vec::with_capacity(n_slots);
         let mut slot_lru_ticks: Vec<u64> = Vec::with_capacity(n_slots);
@@ -1559,16 +1708,28 @@ impl ModelAdapter for LlamaAdapter {
                 .filter(|c| c.file.is_some() && c.file == self.file)
         };
         if let Some(mut carried) = carried {
-            *ngram_pool = carried.ngram_pool;
+            ngram_pool = carried.ngram_pool;
+            if let Some(pool) = carried.pool
+                && LlamaState::restore_pool(&mut state.ctx, &pool.data, &self.limits)
+            {
+                for (slot, (tokens, last_used)) in slots.iter_mut().zip(pool.slots) {
+                    slot.tokens = tokens;
+                    slot.last_used_tick = last_used;
+                    tick = tick.max(last_used);
+                }
+            }
             // Most recent first, in case not all of them fit.
             for slot in &mut slots {
                 let Some(saved) = carried.seqs.pop() else {
                     break;
                 };
+                // Oldest conversations are replaced first.
+                slot.last_used_tick = carried.seqs.len() as u64;
+                tick = tick.max(slot.last_used_tick);
                 // SAFETY: saved by `state_seq_get_data_ext` from the same model
                 // file and configuration.
                 let restored = unsafe {
-                    ctx.state_seq_set_data_ext(
+                    state.ctx.state_seq_set_data_ext(
                         &saved.data,
                         slot.seq_id,
                         LlamaStateSeqFlags::empty(),
@@ -1577,7 +1738,9 @@ impl ModelAdapter for LlamaAdapter {
                 if restored {
                     slot.tokens = saved.tokens;
                 } else {
-                    let _ = ctx.clear_kv_cache_seq(Some(slot.seq_id as u32), None, None);
+                    let _ = state
+                        .ctx
+                        .clear_kv_cache_seq(Some(slot.seq_id as u32), None, None);
                 }
             }
         }
@@ -1596,24 +1759,36 @@ impl ModelAdapter for LlamaAdapter {
 
             let all_idle = slots.iter().all(|s| matches!(s.phase, SlotPhase::Idle));
             if all_idle && pending.is_empty() {
+                slots_gate.set(false);
                 if shutting_down {
                     if !self.gate.is_closed() {
-                        slots.sort_by_key(|s| std::cmp::Reverse(s.last_used_tick));
-                        let mut seqs: Vec<SavedSeq> = slots
-                            .iter()
-                            .filter(|s| s.tokens.len() >= MIN_SNAPSHOT_TOKENS)
-                            .map_while(|s| {
-                                LlamaState::save_seq(ctx, s.seq_id, &s.tokens, &self.limits, || {
-                                    false
-                                })
-                            })
-                            .collect();
-                        seqs.reverse();
-                        let carried = Carried {
+                        let mut carried = Carried {
                             file: self.file,
-                            seqs,
-                            ngram_pool: std::mem::replace(ngram_pool, NgramPool::new(0)),
+                            seqs: Vec::new(),
+                            pool: None,
+                            ngram_pool: std::mem::replace(&mut ngram_pool, NgramPool::new(0)),
                         };
+                        if let Some(paused) = paused.take() {
+                            // Unloaded before the model was needed again.
+                            carried.file = paused.file;
+                            carried.pool = Some(paused.pool);
+                        } else if let Some(state) = &self.state {
+                            slots.sort_by_key(|s| std::cmp::Reverse(s.last_used_tick));
+                            carried.seqs = slots
+                                .iter()
+                                .filter(|s| s.tokens.len() >= MIN_SNAPSHOT_TOKENS)
+                                .map_while(|s| {
+                                    LlamaState::save_seq(
+                                        &state.ctx,
+                                        s.seq_id,
+                                        &s.tokens,
+                                        &self.limits,
+                                        || false,
+                                    )
+                                })
+                                .collect();
+                            carried.seqs.reverse();
+                        }
                         self.limits.saved_state.park(&self.carry, carried);
                     }
                     if let Some(ack) = shutdown_ack.take() {
@@ -1622,7 +1797,7 @@ impl ModelAdapter for LlamaAdapter {
                     return Ok(true);
                 }
                 match cmd_rx.blocking_recv() {
-                    Some(cmd) => pending.push_back(cmd),
+                    Some(cmd) => queue_command(cmd, &mut pending, &mut shutdown_ack),
                     None => {
                         cmd_closed = true;
                         continue;
@@ -1631,54 +1806,7 @@ impl ModelAdapter for LlamaAdapter {
             }
 
             // Drain any additional queued commands without blocking.
-            while !cmd_closed {
-                match cmd_rx.try_recv() {
-                    Ok(cmd) => match cmd {
-                        WorkerCommand::Load { .. } => {
-                            error!("worker: received duplicate Load command");
-                        }
-                        WorkerCommand::Shutdown { ack } => {
-                            if shutdown_ack.is_none() {
-                                shutdown_ack = Some(ack);
-                            } else {
-                                let _ = ack.send(());
-                            }
-                        }
-                        other => pending.push_back(other),
-                    },
-                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                        cmd_closed = true;
-                        break;
-                    }
-                }
-            }
-
-            // Handle any Shutdown/Load that arrived via blocking_recv above.
-            let mut deferred = 0usize;
-            while deferred < pending.len() {
-                match pending.front() {
-                    Some(WorkerCommand::Shutdown { .. }) => {
-                        if let Some(WorkerCommand::Shutdown { ack }) = pending.pop_front() {
-                            if shutdown_ack.is_none() {
-                                shutdown_ack = Some(ack);
-                            } else {
-                                let _ = ack.send(());
-                            }
-                        }
-                    }
-                    Some(WorkerCommand::Load { .. }) => {
-                        let _ = pending.pop_front();
-                        error!("worker: received duplicate Load command");
-                    }
-                    _ => {
-                        if let Some(cmd) = pending.pop_front() {
-                            pending.push_back(cmd);
-                        }
-                        deferred += 1;
-                    }
-                }
-            }
+            queue_waiting_commands(cmd_rx, &mut pending, &mut shutdown_ack, &mut cmd_closed);
 
             // 1. Drain streaming outboxes and cancel disconnected clients.
             for slot in &mut slots {
@@ -1688,9 +1816,80 @@ impl ModelAdapter for LlamaAdapter {
                 }
             }
 
+            // While suspended: wait until the memory is back, or nobody needs
+            // the model any more.
+            if self.state.is_none() {
+                let loaded = if anyone_needs_model(&slots, &pending) {
+                    self.ensure_loaded(config, &mut || {
+                        for slot in &mut slots {
+                            slot.drain_outbox();
+                            if slot.is_closed() {
+                                slot.cancel();
+                            }
+                        }
+                        queue_waiting_commands(
+                            cmd_rx,
+                            &mut pending,
+                            &mut shutdown_ack,
+                            &mut cmd_closed,
+                        );
+                        drop_abandoned(&mut pending);
+                        !anyone_needs_model(&slots, &pending)
+                    })
+                } else {
+                    Ok(false)
+                };
+                match loaded {
+                    Ok(true) => {
+                        if let Some(paused) = paused.take() {
+                            self.resume_slots(config, paused, &mut slots);
+                        }
+                    }
+                    Ok(false) => {
+                        if paused.as_mut().is_some_and(|p| p.since.take().is_some()) {
+                            crate::metrics::record_suspend(&config.id, "client_gone");
+                        }
+                        if slots.iter().any(|s| !s.outbox.is_empty()) {
+                            // Finished replies whose clients read slowly.
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        error!(model_id = %config.id, error = %e, "suspended replies cannot continue");
+                        // The saved conversations go too: `file` may be stale.
+                        if paused.take().is_some_and(|p| p.since.is_some()) {
+                            crate::metrics::record_suspend(&config.id, "failed");
+                        }
+                        let again = || match &e {
+                            EngineError::BackendDraining => EngineError::BackendDraining,
+                            EngineError::ModelLoadFailed(m) => {
+                                EngineError::ModelLoadFailed(m.clone())
+                            }
+                            other => EngineError::InferenceFailed(other.to_string()),
+                        };
+                        for slot in slots.iter_mut().filter(|s| s.needs_model()) {
+                            slot.fail(again());
+                        }
+                        for cmd in pending.drain(..) {
+                            reject_command(cmd, again());
+                        }
+                        continue;
+                    }
+                }
+            }
+
             // 2. Admit pending requests into idle slots with zero-copy prefix forks.
+            let mut admitted = false;
             while !pending.is_empty() && slots.iter().any(|s| matches!(s.phase, SlotPhase::Idle)) {
                 let cmd = pending.pop_front().expect("checked non-empty");
+                let LlamaState {
+                    ctx,
+                    model,
+                    formatter,
+                    ..
+                } = self.state.as_mut().expect("loaded above");
+                admitted = true;
                 admit_batch_command(
                     cmd,
                     model,
@@ -1704,6 +1903,38 @@ impl ModelAdapter for LlamaAdapter {
                     &mut slot_lru_ticks,
                 );
             }
+
+            // Another model may take the memory here: each slot's tokens are
+            // exactly its KV content, without drafts, and the pending token is
+            // not decoded yet.
+            let running = slots.iter().filter(|s| s.needs_model()).count();
+            if admitted || running < last_running {
+                suspend_refused = false;
+            }
+            last_running = running;
+            slots_gate.set(
+                self.limits.suspend_after.is_some()
+                    && can_pause_slots(
+                        suspend_refused,
+                        slots.iter().filter_map(BatchSlot::uses_grammar),
+                    ),
+            );
+            if self.gate.begin_suspend() {
+                paused = self.suspend_slots(config, &mut slots, &mut slots_gate);
+                if paused.is_some() {
+                    continue;
+                }
+                suspend_refused = true;
+            }
+
+            let LlamaState {
+                ctx,
+                batch,
+                piece_bytes,
+                piece_buf,
+                model,
+                ..
+            } = self.state.as_mut().expect("loaded above");
 
             // 3. Build one shared batch: runnable Decode slots first, then chunked Prefill.
             let mut has_active_decode = false;
@@ -1749,7 +1980,7 @@ impl ModelAdapter for LlamaAdapter {
                         context_size,
                         batch_cap,
                     );
-                    spec.propose(&slot.tokens, *pending_token, ngram_pool, limit);
+                    spec.propose(&slot.tokens, *pending_token, &ngram_pool, limit);
                     for i in 0..spec.draft.len() {
                         let at = (pos + 1 + i) as i32;
                         if let Err(e) = batch.add(spec.draft[i], at, &[slot.seq_id], true) {
@@ -1769,11 +2000,17 @@ impl ModelAdapter for LlamaAdapter {
                 if chunk_cap == 0 {
                     break;
                 }
-                if let SlotPhase::Prefill { prompt, cursor, .. } = &slot.phase
+                if let SlotPhase::Prefill {
+                    prompt,
+                    cursor,
+                    resume_pending,
+                    ..
+                } = &slot.phase
                     && slot.outbox.is_empty()
                 {
                     let end = (*cursor + chunk_cap).min(prompt.len());
-                    let is_final = end == prompt.len();
+                    // After a pause the next token is known already.
+                    let is_final = end == prompt.len() && resume_pending.is_none();
                     let last_offset = end - *cursor - 1;
                     let mut last_batch_idx: Option<i32> = None;
                     let mut add_ok = true;
@@ -1879,19 +2116,32 @@ impl ModelAdapter for LlamaAdapter {
             }
             for &(slot_idx, new_cursor, maybe_last_batch_idx) in &prefill_commits {
                 let slot = &mut slots[slot_idx];
-                if let SlotPhase::Prefill { prompt, cursor, .. } = &mut slot.phase {
-                    slot.tokens.extend_from_slice(&prompt[*cursor..new_cursor]);
-                    *cursor = new_cursor;
+                let SlotPhase::Prefill {
+                    prompt,
+                    cursor,
+                    resume_pending,
+                    ..
+                } = &mut slot.phase
+                else {
+                    continue;
+                };
+                slot.tokens.extend_from_slice(&prompt[*cursor..new_cursor]);
+                *cursor = new_cursor;
+                if new_cursor < prompt.len() {
+                    continue;
                 }
+                let resume_pending = *resume_pending;
+                if let SlotPhase::Prefill { req, .. } =
+                    std::mem::replace(&mut slot.phase, SlotPhase::Idle)
+                {
+                    slot.phase = SlotPhase::Decode {
+                        pending_token: resume_pending.unwrap_or(LlamaToken(0)),
+                        req,
+                    };
+                }
+                // Without a row the pending token was sampled before a pause.
                 if let Some(last_batch_idx) = maybe_last_batch_idx {
-                    let old_phase = std::mem::replace(&mut slot.phase, SlotPhase::Idle);
-                    if let SlotPhase::Prefill { req, .. } = old_phase {
-                        slot.phase = SlotPhase::Decode {
-                            pending_token: LlamaToken(0),
-                            req,
-                        };
-                        sample_targets.push((slot_idx, last_batch_idx));
-                    }
+                    sample_targets.push((slot_idx, last_batch_idx));
                 }
             }
 
@@ -2021,6 +2271,8 @@ struct SlotRequestState {
     text: ReplyText,
     completion_tokens: u32,
     spec: Option<Speculator>,
+    /// The sampler points into the loaded model.
+    uses_grammar: bool,
     admitted_tick: u64,
     responder: SlotResponder,
     _guard: Option<InFlightGuard>,
@@ -2031,6 +2283,9 @@ enum SlotPhase {
     Prefill {
         prompt: Vec<LlamaToken>,
         cursor: usize,
+        /// Set when a running reply is read again after a pause: the token to
+        /// go on with, already sampled and sent.
+        resume_pending: Option<LlamaToken>,
         req: Box<SlotRequestState>,
     },
     Decode {
@@ -2076,6 +2331,51 @@ impl BatchSlot {
             }
             SlotPhase::Finishing { chunks, .. } => chunks.is_closed(),
         }
+    }
+
+    /// `false` for finished replies too, which only have chunks to deliver.
+    fn needs_model(&self) -> bool {
+        matches!(
+            self.phase,
+            SlotPhase::Prefill { .. } | SlotPhase::Decode { .. }
+        )
+    }
+
+    /// Whether the request in this slot still needs a grammar. `None` when idle.
+    fn uses_grammar(&self) -> Option<bool> {
+        match &self.phase {
+            SlotPhase::Idle => None,
+            SlotPhase::Prefill { req, .. } | SlotPhase::Decode { req, .. } => {
+                Some(req.uses_grammar)
+            }
+            SlotPhase::Finishing { .. } => Some(false),
+        }
+    }
+
+    /// The KV cache is empty after a pause: compute `computed`, the tokens this
+    /// slot had, once more if its request goes on.
+    fn read_again(&mut self, computed: Vec<LlamaToken>) {
+        self.tokens.clear();
+        self.phase = match std::mem::replace(&mut self.phase, SlotPhase::Idle) {
+            SlotPhase::Prefill {
+                prompt,
+                resume_pending,
+                req,
+                ..
+            } => SlotPhase::Prefill {
+                prompt,
+                cursor: 0,
+                resume_pending,
+                req,
+            },
+            SlotPhase::Decode { pending_token, req } => SlotPhase::Prefill {
+                prompt: computed,
+                cursor: 0,
+                resume_pending: Some(pending_token),
+                req,
+            },
+            other => other,
+        };
     }
 
     fn drain_outbox(&mut self) {
@@ -2282,6 +2582,72 @@ impl BatchSlot {
     }
 }
 
+/// Whether some request still needs the model to compute something.
+fn anyone_needs_model(slots: &[BatchSlot], pending: &VecDeque<WorkerCommand>) -> bool {
+    !pending.is_empty() || slots.iter().any(BatchSlot::needs_model)
+}
+
+fn queue_command(
+    cmd: WorkerCommand,
+    pending: &mut VecDeque<WorkerCommand>,
+    shutdown_ack: &mut Option<tokio::sync::oneshot::Sender<()>>,
+) {
+    match cmd {
+        WorkerCommand::Load { .. } => error!("worker: received duplicate Load command"),
+        WorkerCommand::Shutdown { ack } => {
+            if shutdown_ack.is_none() {
+                *shutdown_ack = Some(ack);
+            } else {
+                let _ = ack.send(());
+            }
+        }
+        chat => pending.push_back(chat),
+    }
+}
+
+/// Take over all commands that wait in the channel, without blocking.
+fn queue_waiting_commands(
+    cmd_rx: &mut tokio::sync::mpsc::Receiver<WorkerCommand>,
+    pending: &mut VecDeque<WorkerCommand>,
+    shutdown_ack: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    closed: &mut bool,
+) {
+    use tokio::sync::mpsc::error::TryRecvError;
+    while !*closed {
+        match cmd_rx.try_recv() {
+            Ok(cmd) => queue_command(cmd, pending, shutdown_ack),
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => *closed = true,
+        }
+    }
+}
+
+/// Drop queued requests whose client left.
+fn drop_abandoned(pending: &mut VecDeque<WorkerCommand>) {
+    for _ in 0..pending.len() {
+        match pending.pop_front() {
+            Some(WorkerCommand::Chat { ack, .. }) if ack.is_closed() => {}
+            Some(WorkerCommand::ChatStream { chunks, done, .. }) if chunks.is_closed() => {
+                let _ = done.send(Ok(()));
+            }
+            Some(cmd) => pending.push_back(cmd),
+            None => break,
+        }
+    }
+}
+
+fn reject_command(cmd: WorkerCommand, err: EngineError) {
+    match cmd {
+        WorkerCommand::Chat { ack, .. } => {
+            let _ = ack.send(Err(err));
+        }
+        WorkerCommand::ChatStream { done, .. } => {
+            let _ = done.send(Err(err));
+        }
+        WorkerCommand::Load { .. } | WorkerCommand::Shutdown { .. } => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn admit_batch_command(
     cmd: WorkerCommand,
@@ -2405,6 +2771,7 @@ fn admit_batch_command(
         return;
     }
 
+    let uses_grammar = uses_grammar(&request);
     let sampler = match build_sampler(model, &request, config.seed) {
         Ok(s) => s,
         Err(e) => {
@@ -2536,6 +2903,7 @@ fn admit_batch_command(
     dst.phase = SlotPhase::Prefill {
         prompt: tokens,
         cursor: prefix_len,
+        resume_pending: None,
         req: Box::new(SlotRequestState {
             prompt_tokens: prompt_len as u32,
             max_tokens,
@@ -2545,6 +2913,7 @@ fn admit_batch_command(
             text: ReplyText::default(),
             completion_tokens: 0,
             spec: speculator_for(config, model),
+            uses_grammar,
             admitted_tick: tick,
             responder,
             _guard: guard,
@@ -3614,6 +3983,122 @@ mod perf_helper_tests {
                 }
             );
         }
+    }
+
+    fn slot_request(uses_grammar: bool) -> Box<SlotRequestState> {
+        let (ack, _) = tokio::sync::oneshot::channel();
+        Box::new(SlotRequestState {
+            prompt_tokens: 0,
+            max_tokens: 1,
+            stop: Vec::new(),
+            sampler: LlamaSampler::greedy(),
+            decoder: encoding_rs::UTF_8.new_decoder(),
+            text: ReplyText::default(),
+            completion_tokens: 0,
+            spec: None,
+            uses_grammar,
+            admitted_tick: 0,
+            responder: SlotResponder::Unary {
+                id: String::new(),
+                created: 0,
+                model: String::new(),
+                ack,
+            },
+            _guard: None,
+        })
+    }
+
+    fn slot_in(phase: SlotPhase) -> BatchSlot {
+        BatchSlot {
+            phase,
+            ..BatchSlot::new(0)
+        }
+    }
+
+    #[test]
+    fn slots_report_whether_they_hold_the_model() {
+        let decode = |uses_grammar| {
+            slot_in(SlotPhase::Decode {
+                pending_token: LlamaToken(1),
+                req: slot_request(uses_grammar),
+            })
+        };
+        let prefill = |uses_grammar| {
+            slot_in(SlotPhase::Prefill {
+                prompt: toks(&[1]),
+                cursor: 0,
+                resume_pending: None,
+                req: slot_request(uses_grammar),
+            })
+        };
+        let finishing = slot_in(SlotPhase::Finishing {
+            chunks: tokio::sync::mpsc::channel(1).0,
+            done: tokio::sync::oneshot::channel().0,
+            _guard: None,
+        });
+        assert_eq!(slot_in(SlotPhase::Idle).uses_grammar(), None);
+        assert_eq!(finishing.uses_grammar(), Some(false));
+        assert!(!finishing.needs_model());
+        for uses_grammar in [false, true] {
+            for slot in [decode(uses_grammar), prefill(uses_grammar)] {
+                assert_eq!(slot.uses_grammar(), Some(uses_grammar));
+                assert!(slot.needs_model());
+            }
+        }
+        // Only delivering, or next to a running reply: both may pause.
+        let can_pause = |slots: &[BatchSlot]| {
+            can_pause_slots(false, slots.iter().filter_map(BatchSlot::uses_grammar))
+        };
+        assert!(!can_pause(&[slot_in(SlotPhase::Idle)]));
+        assert!(can_pause(&[slot_in(SlotPhase::Idle), finishing]));
+        assert!(can_pause(&[decode(false), prefill(false)]));
+        assert!(!can_pause(&[decode(false), prefill(true)]));
+    }
+
+    #[test]
+    fn a_reply_is_read_again_without_losing_its_next_token() {
+        // Running: everything computed so far is the prompt, the token that was
+        // sent already comes next.
+        let mut slot = slot_in(SlotPhase::Decode {
+            pending_token: LlamaToken(9),
+            req: slot_request(false),
+        });
+        slot.prompt_len = 2;
+        slot.read_again(toks(&[1, 2, 3]));
+        let expect = |slot: &BatchSlot, tokens: &[i32], pending: Option<i32>| {
+            assert!(slot.tokens.is_empty());
+            let SlotPhase::Prefill {
+                prompt,
+                cursor: 0,
+                resume_pending,
+                ..
+            } = &slot.phase
+            else {
+                panic!("expected a prefill from the start");
+            };
+            assert_eq!(*prompt, toks(tokens));
+            assert_eq!(*resume_pending, pending.map(LlamaToken));
+        };
+        expect(&slot, &[1, 2, 3], Some(9));
+        assert_eq!(slot.prompt_len, 2);
+        // Paused again before that was done.
+        slot.read_again(toks(&[1]));
+        expect(&slot, &[1, 2, 3], Some(9));
+
+        // Still reading its prompt: starts over, nothing was sampled yet.
+        let mut slot = slot_in(SlotPhase::Prefill {
+            prompt: toks(&[4, 5, 6]),
+            cursor: 2,
+            resume_pending: None,
+            req: slot_request(false),
+        });
+        slot.read_again(toks(&[4, 5]));
+        expect(&slot, &[4, 5, 6], None);
+
+        let mut idle = slot_in(SlotPhase::Idle);
+        idle.tokens = toks(&[1, 2]);
+        idle.read_again(toks(&[1, 2]));
+        assert!(idle.tokens.is_empty() && matches!(idle.phase, SlotPhase::Idle));
     }
 
     #[test]

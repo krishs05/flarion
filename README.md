@@ -490,9 +490,16 @@ vram_wait_secs       = 60    # default with suspend_replies
 2. The other model loads and answers.
 3. Once that model is idle (or has itself run for `suspend_min_run_secs`), the first one loads again, its state is copied back, and the reply continues on the same connection. The client sees a pause, no error and no repeated text.
 
-The reply comes out as if it had never been interrupted, sampled replies included, because the sampler state is kept too. If the saved state cannot be restored, the conversation is read again from its tokens and `flarion_reply_suspends_total{outcome="recomputed"}` counts it.
+With one slot the reply comes out as if it had never been interrupted, sampled replies included, because the sampler state is kept too. If the saved state cannot be restored, the conversation is read again from its tokens and `flarion_reply_suspends_total{outcome="recomputed"}` counts it.
 
-A reply is not suspended when it uses a grammar (`response_format`), when its model is pinned or has `parallel_slots > 1`, while its prompt is still being read, while its client has stopped reading the stream, or when its state would exceed `saved_state_max_mb`. The other request then waits up to `vram_wait_secs`. Non-streaming replies can be suspended as well and count the pause against the 300 s request timeout.
+A reply is not suspended when it uses a grammar (`response_format` or a forced tool call), when its model is pinned, or when its state would exceed `saved_state_max_mb`. With one slot it is not suspended either while its prompt is still being read or while its client has stopped reading the stream. The other request then waits up to `vram_wait_secs`. Non-streaming replies can be suspended as well and count the pause against the 300 s request timeout.
+
+With `parallel_slots > 1` all replies of a model pause and continue together:
+
+- Prompts that are still being read pause too, and new requests that arrive during the pause wait until the model is back.
+- One request with a grammar keeps the whole model running until that request is done.
+- The state of all slots moves to RAM as one block, in which a prompt prefix shared between slots is stored once. It has to fit into `saved_state_max_mb`; if it does not, cached conversations of idle slots are dropped first.
+- Every reply continues correctly from the same token, but batched output is not guaranteed to be bit-identical between runs, paused or not.
 
 ## Metrics
 

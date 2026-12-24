@@ -34,6 +34,8 @@ use template::ToolTemplate;
 /// Longest wait for a reply to reach a token boundary and copy its state.
 /// Loads of other models wait meanwhile, so this stays short.
 const SUSPEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// The same with parallel slots, which read whole batches of prompts at once.
+const SUSPEND_SLOTS_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a load looks again whether a busy model can make way.
 const VRAM_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -901,7 +903,12 @@ impl InferenceBackend for LlamaBackend {
 
     async fn suspend(&self) -> Result<(), EngineError> {
         let gate = self.gate().ok_or(EngineError::BackendBusy)?;
-        if !gate.request_suspend(SUSPEND_TIMEOUT).await {
+        let timeout = if self.config.parallel_slots.unwrap_or(1) > 1 {
+            SUSPEND_SLOTS_TIMEOUT
+        } else {
+            SUSPEND_TIMEOUT
+        };
+        if !gate.request_suspend(timeout).await {
             return Err(EngineError::BackendBusy);
         }
         self.release_reservation().await;
