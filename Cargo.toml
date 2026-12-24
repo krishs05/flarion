@@ -14,7 +14,7 @@ llama-cpp-2 = "0.1.161"
 llama-cpp-sys-2 = { version = "0.1.161", optional = true }
 serde = { version = "1", features = ["derive"] }
 # Key order matters: tool schemas are shown to models and shape the grammar.
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 minijinja = { version = "2", features = ["builtins", "json", "fuel", "preserve_order"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 toml = "0.9"

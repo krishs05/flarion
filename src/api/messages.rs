@@ -12,6 +12,8 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use serde::de::{Deserializer, SeqAccess, Visitor, value::SeqAccessDeserializer};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 
 use crate::api::chat::{ChatEvent, ChatOutcome, ChatStream, run_chat};
@@ -131,14 +133,36 @@ struct InputMessage {
     content: Content,
 }
 
-#[derive(Deserialize)]
-#[serde(
-    untagged,
-    expecting = "expected a string or a list of content blocks with a type"
-)]
+const CONTENT_SHAPE: &str = "a string or a list of content blocks with a type";
+
 enum Content {
     Text(String),
     Blocks(Vec<Block>),
+}
+
+/// By hand because an untagged enum keeps a second, much larger copy of all it
+/// reads.
+impl<'de> Deserialize<'de> for Content {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor;
+        impl<'de> Visitor<'de> for ContentVisitor {
+            type Value = Content;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(CONTENT_SHAPE)
+            }
+            fn visit_str<E>(self, text: &str) -> Result<Content, E> {
+                Ok(Content::Text(text.to_owned()))
+            }
+            fn visit_string<E>(self, text: String) -> Result<Content, E> {
+                Ok(Content::Text(text))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Content, A::Error> {
+                Deserialize::deserialize(SeqAccessDeserializer::new(seq)).map(Content::Blocks)
+            }
+        }
+        deserializer.deserialize_any(ContentVisitor)
+    }
 }
 
 /// Any content block. Which fields are set depends on `kind`.
@@ -151,7 +175,9 @@ struct Block {
     name: Option<String>,
     input: Option<Value>,
     tool_use_id: Option<String>,
-    content: Option<Content>,
+    /// Read only for `tool_result`. Other blocks put objects here, and parsing
+    /// it right away would let a request nest blocks in blocks without end.
+    content: Option<Box<RawValue>>,
     is_error: Option<bool>,
 }
 
@@ -333,7 +359,9 @@ fn add_user_message(out: &mut Vec<ChatMessage>, content: Content) -> Result<(), 
         if block.is_error == Some(true) {
             result.push_str("Error: ");
         }
-        result.push_str(&tool_result_text(block.content));
+        let text = tool_result_text(block.content.as_deref())
+            .map_err(|e| format!("content[{i}].content: {e}"))?;
+        result.push_str(&text);
         out.push(ChatMessage {
             tool_call_id: Some(id),
             ..message("tool", result)
@@ -347,9 +375,14 @@ fn add_user_message(out: &mut Vec<ChatMessage>, content: Content) -> Result<(), 
 
 /// Clients put whatever a tool returned here, so nothing is refused: one image
 /// would break the whole session.
-fn tool_result_text(content: Option<Content>) -> String {
+fn tool_result_text(content: Option<&RawValue>) -> Result<String, String> {
     let mut out = String::new();
-    for block in content.map(Content::into_blocks).unwrap_or_default() {
+    let Some(content) = content else {
+        return Ok(out);
+    };
+    let content: Content =
+        serde_json::from_str(content.get()).map_err(|_| format!("expected {CONTENT_SHAPE}"))?;
+    for block in content.into_blocks() {
         match block.text {
             Some(text) if block.kind == "text" => append(&mut out, &text),
             _ => append(
@@ -358,7 +391,7 @@ fn tool_result_text(content: Option<Content>) -> String {
             ),
         }
     }
-    out
+    Ok(out)
 }
 
 fn to_assistant_message(content: Content) -> Result<ChatMessage, String> {
@@ -985,6 +1018,48 @@ mod tests {
         );
     }
 
+    /// Conversations that began at Anthropic carry results of server tools,
+    /// whose content may be an object.
+    #[test]
+    fn history_with_server_tool_results_is_accepted() {
+        assert_eq!(
+            mapped(json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "server_tool_use", "id": "s", "name": "web_search", "input": {}},
+                    {"type": "web_search_tool_result", "tool_use_id": "s", "content":
+                        {"type": "web_search_tool_result_error", "error_code": "unavailable"}},
+                    {"type": "web_search_tool_result", "tool_use_id": "s", "content":
+                        [{"type": "web_search_result", "url": "u", "encrypted_content": "e"}]},
+                    {"type": "tool_search_tool_result", "tool_use_id": "s", "content":
+                        {"type": "tool_search_tool_search_result", "tool_references": []}},
+                    {"type": "text", "text": "Hm."}]},
+            ])),
+            json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "Hm."},
+            ])
+        );
+    }
+
+    /// Every level that is parsed costs memory, so a request must not be able
+    /// to choose how many there are. JSON this deep fails if all are parsed.
+    #[test]
+    fn nested_content_is_not_parsed() {
+        let nested = |kind: &str| {
+            let open = r#"{"type":"text","text":"x","content":["#.repeat(500);
+            let body = format!(
+                r#"{{"model":"m","max_tokens":9,"messages":[{{"role":"user","content":[
+                {{"type":"{kind}","text":"a","tool_use_id":"t","content":[{open}{}]}}]}}]}}"#,
+                "]}".repeat(500)
+            );
+            let raw: MessagesRequest = serde_json::from_str(&body).unwrap();
+            to_chat_request(raw).unwrap().messages.remove(0).content
+        };
+        assert_eq!(nested("text"), "a");
+        assert_eq!(nested("tool_result"), "x");
+    }
+
     #[test]
     fn tools_become_functions_and_foreign_ones_are_skipped() {
         let schema = json!({"type": "object", "properties": {"p": {"type": "string"}}});
@@ -1042,6 +1117,10 @@ mod tests {
             (
                 user(json!({"type": "tool_result", "content": "x"})),
                 "messages[0].content[0].tool_use_id: field required",
+            ),
+            (
+                user(json!({"type": "tool_result", "tool_use_id": "t", "content": {"a": 1}})),
+                "messages[0].content[0].content: expected a string or a list of content blocks",
             ),
             (
                 json!({"messages": [{"role": "wizard", "content": "x"}]}),
