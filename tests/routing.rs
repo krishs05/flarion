@@ -333,3 +333,137 @@ async fn mid_stream_failure_does_not_invoke_fallback() {
         "primary's two chunks should have reached the client"
     );
 }
+
+type Script = Vec<(Duration, flarion::api::types::ChatCompletionChunk)>;
+
+fn rejecting(id: &str, status: u16, message: &str) -> Arc<dyn InferenceBackend> {
+    let body = serde_json::json!({"error": {"message": message}}).to_string();
+    Arc::new(MockBackend::failing(
+        id,
+        EngineError::upstream_rejected(status, &body),
+    ))
+}
+
+/// Send a request to a route over `targets` (ids t0, t1, ...). Returns status,
+/// body text and the Prometheus metrics it produced.
+async fn send_routed(
+    targets: Vec<Arc<dyn InferenceBackend>>,
+    stream: bool,
+) -> (StatusCode, String, String) {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+
+    let ids: Vec<String> = (0..targets.len()).map(|i| format!("t{i}")).collect();
+    let rule = rule_default(
+        "default",
+        targets,
+        ids.iter().map(String::as_str).collect(),
+        Duration::from_secs(5),
+    );
+    let route = CompiledRoute {
+        id: "chat".into(),
+        rules: vec![rule],
+    };
+    let mut registry = BackendRegistry::new();
+    registry.insert("chat".into(), Arc::new(RoutedBackend::new(route, 4096)));
+    let app = create_router(
+        Arc::new(registry),
+        &ServerConfig::default(),
+        &MetricsConfig::default(),
+        None,
+    );
+    let response = app
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(request_body("chat", stream)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8(bytes.to_vec()).unwrap();
+    (status, body, handle.render())
+}
+
+fn fallbacks(metrics: &str) -> Vec<&str> {
+    metrics
+        .lines()
+        .filter(|l| l.starts_with("flarion_fallbacks_total{"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_rejected_target_falls_back_and_says_why() {
+    for (status, reason) in [
+        (401, "upstream_auth"),
+        (403, "upstream_auth"),
+        (400, "upstream_rejected"),
+        (404, "upstream_rejected"),
+    ] {
+        for stream in [false, true] {
+            let good = Arc::new(MockBackend::succeeding("t1", "from-t1"));
+            let (got, body, metrics) =
+                send_routed(vec![rejecting("t0", status, "no"), good], stream).await;
+            assert_eq!(got, StatusCode::OK, "{body}");
+            assert!(body.contains("from-t1"), "{body}");
+            let lines = fallbacks(&metrics);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].contains(&format!("reason=\"{reason}\"")),
+                "{lines:?}"
+            );
+            assert!(lines[0].ends_with(" 1"), "{lines:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn when_every_target_fails_the_first_complaint_about_the_request_is_returned() {
+    for stream in [false, true] {
+        let targets = vec![
+            Arc::new(MockBackend::failing("t0", EngineError::Timeout)) as Arc<dyn InferenceBackend>,
+            rejecting("t1", 401, "bad key"),
+            rejecting("t2", 422, "first reason"),
+            rejecting("t3", 400, "second reason"),
+        ];
+        let (status, body, metrics) = send_routed(targets, stream).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            body.contains("first reason") && !body.contains("second"),
+            "{body}"
+        );
+        assert!(metrics.contains("flarion_route_exhausted_total{route=\"chat\"} 1"));
+
+        // Nothing here is the client's fault.
+        let targets = vec![rejecting("t0", 401, "a"), rejecting("t1", 403, "b")];
+        let (status, body, _) = send_routed(targets, stream).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(body.contains("all backends failed"), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn a_streaming_target_that_ends_without_a_chunk_keeps_its_error() {
+    let overflow = EngineError::ContextLengthExceeded {
+        requested: 9000,
+        max: 4096,
+    };
+    let target = MockBackend::streaming_script("t0", Script::new(), Err(overflow));
+    let (status, body, _) = send_routed(vec![Arc::new(target)], true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("requested 9000, max 4096"), "{body}");
+
+    let limited = EngineError::RateLimited { retry_after: None };
+    for (end, reason) in [(Err(limited), "rate_limited"), (Ok(()), "network")] {
+        let target = MockBackend::streaming_script("t0", Script::new(), end);
+        let (status, _, metrics) = send_routed(vec![Arc::new(target)], true).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            metrics.contains(&format!("reason=\"{reason}\"")),
+            "{metrics}"
+        );
+    }
+}

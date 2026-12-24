@@ -69,6 +69,9 @@ impl AnthropicBackend {
     }
 
     fn upstream_error(&self, status: reqwest::StatusCode, body: &str) -> EngineError {
+        if status.is_client_error() && status.as_u16() != 429 {
+            return EngineError::upstream_rejected(status.as_u16(), body);
+        }
         let upstream_message = serde_json::from_str::<serde_json::Value>(body)
             .ok()
             .and_then(|v| {

@@ -24,6 +24,8 @@ All notable changes to Flarion. Format loosely follows [Keep a Changelog](https:
 - Chat templates render through a Jinja engine and always get exactly one BOS token.
 - llama-cpp-2 0.1.161.
 - Cloud models get `temperature`, `top_p` and a token limit only if the client set them, or `max_tokens_cap` if the operator did. The filled-in defaults made newer OpenAI and Anthropic models refuse every request. `api.openai.com` gets the limit as `max_completion_tokens`.
+- A provider's 400, 404, 413 and 422 reach the client as such, and a 429 as 429 with `Retry-After`. They were 500 and 502.
+- Routes try the next target after any provider 4xx. A refused API key is logged as a warning.
 - Parameters that cannot be honored get a `400` instead of being ignored. Malformed JSON bodies get an OpenAI-style error body.
 
 ### Fixed
@@ -38,6 +40,7 @@ All notable changes to Flarion. Format loosely follows [Keep a Changelog](https:
 - JSON schemas with self-referencing or very deep `$ref` chains get a `400`. They could crash the server.
 - Speculative decoding is off for recurrent and hybrid models, which cannot undo rejected drafts.
 - With `parallel_slots > 1`, recurrent and hybrid models (and those with `swa_full = false`) copied a shared prompt prefix together with the other user's newest state, which leaked into the reply. They now share a prefix only when it matches completely.
+- A stream that fails before its first output, for example because the prompt is too long, returns an HTTP error status instead of a 200 with an error event.
 - Cloud streams that break off or report an error no longer end in a clean `[DONE]`.
 - Streamed requests are recorded with their real token counts instead of 0.
 

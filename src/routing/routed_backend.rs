@@ -83,8 +83,14 @@ impl<T> AbortOnDrop<T> {
         Self(Some(handle))
     }
 
-    fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
-        self.0.take()
+    /// Wait for the task. `None` if it panicked.
+    async fn join(&mut self) -> Option<T> {
+        let result = match &mut self.0 {
+            Some(handle) => handle.await.ok(),
+            None => None,
+        };
+        self.0 = None;
+        result
     }
 }
 
@@ -222,7 +228,57 @@ impl RoutedBackend {
             EngineError::Network(_) => "network",
             EngineError::UpstreamServerError { .. } => "upstream_5xx",
             EngineError::RateLimited { .. } => "rate_limited",
+            EngineError::UpstreamRejected {
+                status: 401 | 403, ..
+            } => "upstream_auth",
+            EngineError::UpstreamRejected { .. } => "upstream_rejected",
             _ => "other",
+        }
+    }
+
+    /// Record that `backend_id` failed and `to_backend` is next.
+    fn record_fallback(&self, backend_id: &str, to_backend: String, reason: &'static str) {
+        // The next target may hide this from the client, and cost more.
+        if reason == "upstream_auth" {
+            tracing::warn!(
+                route = %self.route.id,
+                backend = %backend_id,
+                "the provider refuses this backend's credentials, check its api_key"
+            );
+        }
+        metrics::counter!(
+            FALLBACKS_TOTAL,
+            "route" => self.route.id.clone(),
+            "from_backend" => backend_id.to_owned(),
+            "to_backend" => to_backend,
+            "reason" => reason,
+        )
+        .increment(1);
+    }
+
+    /// The error of a route whose targets all failed. When a target found
+    /// fault with the request itself, the client needs to hear that.
+    fn exhausted(&self, mut attempts: Vec<(String, Box<EngineError>)>) -> EngineError {
+        metrics::counter!(
+            ROUTE_EXHAUSTED_TOTAL,
+            "route" => self.route.id.clone(),
+        )
+        .increment(1);
+        let blames_request = |err: &EngineError| {
+            matches!(
+                err,
+                EngineError::UpstreamRejected {
+                    status: 400 | 404 | 413 | 422,
+                    ..
+                } | EngineError::ContextLengthExceeded { .. }
+            )
+        };
+        match attempts.iter().position(|(_, err)| blames_request(err)) {
+            Some(i) => *attempts.swap_remove(i).1,
+            None => EngineError::AllBackendsFailed {
+                route_id: self.route.id.clone(),
+                attempts,
+            },
         }
     }
 }
@@ -336,21 +392,13 @@ impl InferenceBackend for RoutedBackend {
                     return Ok(response);
                 }
                 Err(err) if is_retryable(&err) => {
-                    let from_backend = backend_id.clone();
                     let to_backend = if pos + 1 < target_count {
                         let next_idx = candidate_target_index(pos + 1, preferred_idx);
                         rule.target_ids[next_idx].clone()
                     } else {
                         "none".into()
                     };
-                    metrics::counter!(
-                        FALLBACKS_TOTAL,
-                        "route" => self.route.id.clone(),
-                        "from_backend" => from_backend,
-                        "to_backend" => to_backend,
-                        "reason" => Self::reason_label(&err),
-                    )
-                    .increment(1);
+                    self.record_fallback(&backend_id, to_backend, Self::reason_label(&err));
                     tracing::warn!(
                         route = %self.route.id,
                         backend = %backend_id,
@@ -365,16 +413,7 @@ impl InferenceBackend for RoutedBackend {
             }
         }
 
-        metrics::counter!(
-            ROUTE_EXHAUSTED_TOTAL,
-            "route" => self.route.id.clone(),
-        )
-        .increment(1);
-
-        Err(EngineError::AllBackendsFailed {
-            route_id: self.route.id.clone(),
-            attempts,
-        })
+        Err(self.exhausted(attempts))
     }
 
     async fn chat_completion_stream(
@@ -438,10 +477,20 @@ impl InferenceBackend for RoutedBackend {
                 }
             }));
 
-            let first = tokio::time::timeout(rule.first_token_timeout, internal_rx.recv()).await;
+            // A target that ends without a chunk says why in its task's result.
+            let first = tokio::time::timeout(rule.first_token_timeout, async {
+                match internal_rx.recv().await {
+                    Some(chunk) => Ok(chunk),
+                    None => Err(match task.join().await {
+                        Some(Err(err)) => err,
+                        _ => EngineError::Network("stream closed before first chunk".into()),
+                    }),
+                }
+            })
+            .await;
 
             match first {
-                Ok(Some(chunk)) => {
+                Ok(Ok(chunk)) => {
                     self.record_prefix_affinity(prefix_hash, &backend_id);
                     let elapsed = start.elapsed().as_secs_f64();
                     metrics::histogram!(
@@ -466,10 +515,7 @@ impl InferenceBackend for RoutedBackend {
                         }
                     }
 
-                    let result = match task.take() {
-                        Some(handle) => handle.await.unwrap_or(Ok(())),
-                        None => Ok(()),
-                    };
+                    let result = task.join().await.unwrap_or(Ok(()));
 
                     metrics::counter!(
                         REQUESTS_TOTAL,
@@ -480,36 +526,26 @@ impl InferenceBackend for RoutedBackend {
                     .increment(1);
                     return result;
                 }
-                Ok(None) | Err(_) => {
-                    drop(task);
-                    let err = match first {
-                        Err(_) => EngineError::Timeout,
-                        Ok(None) => EngineError::Network("stream closed before first chunk".into()),
-                        _ => unreachable!(),
+                failed => {
+                    let (err, reason) = match failed {
+                        Ok(Err(err)) => {
+                            let reason = Self::reason_label(&err);
+                            (err, reason)
+                        }
+                        _ => (EngineError::Timeout, "first_token_timeout"),
                     };
+                    drop(task); // Aborts a target that timed out.
                     let to_backend = if pos + 1 < target_count {
                         let next_idx = candidate_target_index(pos + 1, preferred_idx);
                         rule.target_ids[next_idx].clone()
                     } else {
                         "none".into()
                     };
-                    let reason = if matches!(err, EngineError::Timeout) {
-                        "first_token_timeout"
-                    } else {
-                        Self::reason_label(&err)
-                    };
-                    metrics::counter!(
-                        FALLBACKS_TOTAL,
-                        "route" => self.route.id.clone(),
-                        "from_backend" => backend_id.clone(),
-                        "to_backend" => to_backend,
-                        "reason" => reason,
-                    )
-                    .increment(1);
+                    self.record_fallback(&backend_id, to_backend, reason);
                     tracing::warn!(
                         route = %self.route.id,
                         backend = %backend_id,
-                        reason = %reason,
+                        error = %err,
                         "streaming target failed before first chunk; trying next"
                     );
                     attempts.push((backend_id, Box::new(err)));
@@ -519,16 +555,7 @@ impl InferenceBackend for RoutedBackend {
             }
         }
 
-        metrics::counter!(
-            ROUTE_EXHAUSTED_TOTAL,
-            "route" => self.route.id.clone(),
-        )
-        .increment(1);
-
-        Err(EngineError::AllBackendsFailed {
-            route_id: self.route.id.clone(),
-            attempts,
-        })
+        Err(self.exhausted(attempts))
     }
 
     fn model_info(&self) -> ModelInfo {

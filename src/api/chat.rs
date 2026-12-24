@@ -5,7 +5,8 @@ use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -129,6 +130,88 @@ fn count_stream(status: &'static str) {
     .increment(1);
 }
 
+/// How long a stream holds back its status line to learn whether it fails.
+const STATUS_WAIT: Duration = Duration::from_secs(5);
+/// The same once the first chunk is there. Local models send the role chunk
+/// before they check the context length, so errors are only moments away; what
+/// takes longer is the prompt.
+const STATUS_WAIT_AFTER_CHUNK: Duration = Duration::from_millis(500);
+
+/// Read up to the first chunk that has output, or until a wait above runs out.
+/// Returns the chunks read, and the error if the reply has already failed.
+async fn await_output(
+    rx: &mut mpsc::Receiver<ChatCompletionChunk>,
+    err_rx: &mut oneshot::Receiver<ApiError>,
+) -> (Vec<ChatCompletionChunk>, Option<ApiError>) {
+    let has_output = |chunk: &ChatCompletionChunk| {
+        chunk.choices.iter().any(|c| {
+            c.finish_reason.is_some()
+                || c.delta.tool_calls.is_some()
+                || c.delta.content.as_ref().is_some_and(|s| !s.is_empty())
+        })
+    };
+    let mut early = Vec::new();
+    let mut deadline = tokio::time::Instant::now() + STATUS_WAIT;
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Err(_) => return (early, None),
+            Ok(Some(chunk)) => {
+                let output = has_output(&chunk);
+                early.push(chunk);
+                if output {
+                    return (early, None);
+                }
+                if early.len() == 1 {
+                    deadline = deadline.min(tokio::time::Instant::now() + STATUS_WAIT_AFTER_CHUNK);
+                }
+            }
+            Ok(None) => {
+                let err = match tokio::time::timeout_at(deadline, err_rx).await {
+                    Err(_) => None,
+                    Ok(result) => Some(result.unwrap_or_else(|_| cut_short())),
+                };
+                return (early, err);
+            }
+        }
+    }
+}
+
+fn cut_short() -> ApiError {
+    ApiError::BadGateway("stream ended before the reply was complete".into())
+}
+
+/// Metrics and the admin event at the end of a streamed request.
+async fn finish_stream(
+    guard: InFlightStreamGuard,
+    estimated_prompt_tokens: f64,
+    usage: Option<&Usage>,
+    err: Option<&ApiError>,
+) {
+    count_stream(if err.is_some() {
+        "server_error"
+    } else {
+        "success"
+    });
+    // route/backend labels aren't known when streaming, so use a
+    // coarse "streaming" label for the token histograms.
+    metrics::histogram!(
+        PROMPT_TOKENS,
+        "route" => "streaming",
+        "backend" => "streaming",
+    )
+    .record(usage.map_or(estimated_prompt_tokens, |u| u.prompt_tokens as f64));
+    if let Some(usage) = usage {
+        metrics::histogram!(
+            COMPLETION_TOKENS,
+            "route" => "streaming",
+            "backend" => "streaming",
+        )
+        .record(usage.completion_tokens as f64);
+    }
+    // Admin lifecycle event — disarms guard, decrements counter, records event.
+    guard.finalize(usage, err.map(ToString::to_string)).await;
+}
+
 /// What the terminal SSE events need to know about the chunks before them.
 #[derive(Default)]
 struct StreamTail {
@@ -193,19 +276,27 @@ pub async fn chat_completions(
     };
 
     if is_stream {
-        // Streaming: response headers are flushed before the first chunk, so
-        // the X-Flarion-* trace headers cannot be populated — routing trace
-        // is only surfaced via server logs and metrics emitted by
-        // RoutedBackend.
+        // Streaming: the status line may go out before a target has answered,
+        // so the X-Flarion-* trace headers are not set — the routing trace is
+        // only surfaced via server logs and metrics emitted by RoutedBackend.
 
         if let Some(admin) = admin.as_ref() {
             admin.tracker.in_flight_inc(&model_id);
         }
+        // From here on a client that leaves is counted as canceled.
+        let guard = InFlightStreamGuard {
+            admin: admin.clone(),
+            model_id: model_id.clone(),
+            req_id: req_id.clone(),
+            started: start,
+            backend_id: model_id.clone(),
+            armed: true,
+        };
         if let Some(admin) = admin.as_ref() {
             admin
                 .tracker
                 .record(crate::admin::types::RequestEvent::Started {
-                    id: req_id.clone(),
+                    id: req_id,
                     ts: chrono::Utc::now().to_rfc3339(),
                     route: None,
                     backend: model_id.clone(),
@@ -213,21 +304,12 @@ pub async fn chat_completions(
                 .await;
         }
 
-        let guard = InFlightStreamGuard {
-            admin: admin.clone(),
-            model_id: model_id.clone(),
-            req_id,
-            started: start,
-            backend_id: model_id.clone(),
-            armed: true,
-        };
-
-        let (tx, rx) = tokio::sync::mpsc::channel::<ChatCompletionChunk>(256);
+        let (tx, mut rx) = mpsc::channel::<ChatCompletionChunk>(256);
         let backend_clone = backend.clone();
 
         // Surface a terminal failure (if any) from the background task to the
         // SSE stream. A oneshot is enough: only the first failure matters.
-        let (err_tx, err_rx) = tokio::sync::oneshot::channel::<String>();
+        let (err_tx, mut err_rx) = oneshot::channel::<ApiError>();
 
         tokio::spawn(async move {
             let (result, _trace) = with_trace(async move {
@@ -240,15 +322,21 @@ pub async fn chat_completions(
             .await;
             if let Err(e) = result {
                 tracing::error!(error = %e, "streaming inference failed");
-                // Opaque client-facing message; detail is in the log above.
-                let _ = err_tx.send("upstream streaming error".to_string());
+                let _ = err_tx.send(ApiError::from(e));
             }
         });
+
+        let (early, err) = await_output(&mut rx, &mut err_rx).await;
+        if let Some(err) = err {
+            finish_stream(guard, prompt_tokens, None, Some(&err)).await;
+            return Err(err);
+        }
 
         let tail = Arc::new(Mutex::new(StreamTail::default()));
         let tail_w = tail.clone();
         let mut encoder = FastSseChunkEncoder::new();
-        let stream = ReceiverStream::new(rx).filter_map(move |mut chunk| {
+        let chunks = tokio_stream::iter(early).chain(ReceiverStream::new(rx));
+        let stream = chunks.filter_map(move |mut chunk| {
             let finished = chunk.choices.iter().any(|c| c.finish_reason.is_some());
             let usage = chunk.usage.take();
             if finished || usage.is_some() {
@@ -285,7 +373,7 @@ pub async fn chat_completions(
             // Emit a terminal `error` SSE event (if any) before the standard
             // `[DONE]` sentinel, so clients can distinguish clean finish
             // from upstream failure.
-            let mut err = err_rx.await.ok();
+            let mut err = err_rx.await.ok().map(ApiError::for_running_stream);
             let StreamTail {
                 finished,
                 usage_chunk,
@@ -293,40 +381,15 @@ pub async fn chat_completions(
             // The client is still here, so a missing finish_reason means that
             // the reply was cut short, whatever the backend says.
             if err.is_none() && !finished {
-                err = Some("stream ended before the reply was complete".into());
+                err = Some(cut_short());
             }
 
             let usage = usage_chunk.as_ref().and_then(|c| c.usage.as_ref());
-            count_stream(if err.is_some() {
-                "server_error"
-            } else {
-                "success"
-            });
-            // route/backend labels aren't known when streaming, so use a
-            // coarse "streaming" label for the token histograms.
-            metrics::histogram!(
-                PROMPT_TOKENS,
-                "route" => "streaming",
-                "backend" => "streaming",
-            )
-            .record(usage.map_or(prompt_tokens, |u| u.prompt_tokens as f64));
-            if let Some(usage) = usage {
-                metrics::histogram!(
-                    COMPLETION_TOKENS,
-                    "route" => "streaming",
-                    "backend" => "streaming",
-                )
-                .record(usage.completion_tokens as f64);
-            }
+            finish_stream(guard, prompt_tokens, usage, err.as_ref()).await;
 
-            // Admin lifecycle event — disarms guard, decrements counter, records event.
-            guard.finalize(usage, err.clone()).await;
-
-            if let Some(msg) = err {
-                let body = serde_json::json!({
-                    "error": { "message": msg, "type": "server_error", "code": "upstream_error" }
-                });
-                return vec![Event::default().event("error").data(body.to_string())];
+            if let Some(err) = err {
+                let body = err.openai_body().to_string();
+                return vec![Event::default().event("error").data(body)];
             }
             let mut events = Vec::with_capacity(2);
             if include_usage

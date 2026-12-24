@@ -195,7 +195,7 @@ first_token_timeout_ms = 5000
 | `content_regex` | string | regex matched against the last user message |
 | `header_equals` | table | exact match on request headers |
 
-**Fallback behavior.** On retryable errors (timeout, network, HTTP 5xx/429) the router tries the next target. Non-retryable errors surface immediately. Streaming: the fallback window closes at the first chunk; mid-stream failures surface as an error.
+**Fallback behavior.** On a timeout, a network error or any HTTP 4xx or 5xx from a provider the router tries the next target. Other errors surface immediately. If all targets fail and one of them found fault with the request itself (400, 404, 413, 422 or a context overflow), the client gets the first such error, otherwise a 502. A provider that refuses its API key is logged as a warning and counted with `reason="upstream_auth"`, since the next target hides it from clients. Streaming: the fallback window closes at the first chunk; mid-stream failures surface as an error.
 
 **Response headers (non-streaming):**
 
@@ -304,7 +304,11 @@ OpenAI-compatible surface:
 
 Parameters that Flarion cannot honor (`n > 1`, `logprobs`, image or audio content, ...) get a `400` instead of being ignored.
 
+**Upstream errors.** A provider's 400, 404, 413 and 422 reach the client with their status, message and code, and a 429 with its `Retry-After`. Refused credentials become a 502 without the provider's text, which can quote the key. Everything else is an opaque 502.
+
 ## Streaming
+
+Failures that happen before the first output are ordinary HTTP errors: Flarion holds the status line back until there is output, for at most 5 seconds, or half a second once the model has started on a long prompt. Later failures arrive as an SSE `error` event, without `[DONE]`.
 
 v0.6.0 switched to true token-by-token streaming. Chunks arrive progressively as tokens are generated, matching the OpenAI streaming contract. OpenAI SDK, LangChain, raw SSE parsers — all work unchanged.
 

@@ -424,9 +424,22 @@ async fn anthropic_streams_are_translated() {
 
     // Output that broke its schema must not reach the client as a call.
     let failed = "schema_enforcement_failed";
-    let (backend, _server) = cloud("anthropic", sse(&[begin, end(failed)])).await;
-    let (_, body) = send_text(backend, json!({"stream": true})).await;
+    let text = [
+        start(0, json!({"type": "text", "text": ""})),
+        delta(0, json!({"type": "text_delta", "text": "{"})),
+        stop(0),
+    ];
+    let mut events = vec![begin.clone()];
+    events.extend(text);
+    events.push(end(failed));
+    let (backend, _server) = cloud("anthropic", sse(&events)).await;
+    let (status, body) = send_text(backend, json!({"stream": true})).await;
+    assert_eq!(status, StatusCode::OK);
     assert!(body.contains("event: error") && !body.contains("[DONE]"));
+    // Without any output before it, the status line can still tell.
+    let (backend, _server) = cloud("anthropic", sse(&[begin, end(failed)])).await;
+    let (status, body) = send_text(backend, json!({"stream": true})).await;
+    assert!(status.is_server_error(), "{body}");
     let (backend, _server) = cloud("anthropic", anthropic_reply(json!([tool("a")]), failed)).await;
     assert!(send(backend, json!({})).await.0.is_server_error());
 }

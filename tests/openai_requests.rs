@@ -382,3 +382,72 @@ async fn anthropic_gets_max_tokens_and_at_most_one_sampling_value() {
         (Some(t), None, json!(2048))
     );
 }
+
+/// Collects log output of the current thread.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn upstream_4xx_reaches_the_client_as_what_it_is() {
+    let reject = |status: u16, message: &str| {
+        ResponseTemplate::new(status)
+            .set_body_json(json!({"error": {"message": message, "code": "some_code"}}))
+    };
+    for kind in ["openai", "anthropic"] {
+        for stream in [false, true] {
+            let extra = json!({"stream": stream});
+            let server = upstream(reject(400, "temperature is not supported")).await;
+            let (status, body) = send(cloud(kind, &server.uri(), ""), extra.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{kind} {stream}");
+            assert_eq!(
+                body["error"],
+                json!({"message": "temperature is not supported",
+                    "type": "invalid_request_error", "code": "some_code"})
+            );
+
+            let log = LogBuffer::default();
+            let writer = log.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(move || writer.clone())
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            let server = upstream(reject(401, "Incorrect API key provided: sk-abc")).await;
+            let (status, body) = send(cloud(kind, &server.uri(), ""), extra.clone()).await;
+            drop(guard);
+            assert_eq!(status, StatusCode::BAD_GATEWAY);
+            assert_eq!(
+                body["error"]["message"],
+                "the upstream refused Flarion's credentials for this model"
+            );
+            let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert!(log.contains("refused the configured credentials"), "{log}");
+            assert!(!log.contains("sk-abc") && !body.to_string().contains("sk-abc"));
+
+            let server = upstream(reject(429, "slow down").insert_header("retry-after", "7")).await;
+            let request = json!({"model": "mock", "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]});
+            let resp = app(cloud(kind, &server.uri(), ""))
+                .oneshot(
+                    Request::post("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(request.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.headers()["retry-after"], "7");
+        }
+    }
+}

@@ -20,6 +20,14 @@ pub enum EngineError {
     Network(String),
     #[error("upstream server error ({status}): {body}")]
     UpstreamServerError { status: u16, body: String },
+    /// A 4xx from a cloud provider. The message is the provider's own and safe
+    /// to log and to show; build it with [`EngineError::upstream_rejected`].
+    #[error("upstream rejected the request ({status}): {message}")]
+    UpstreamRejected {
+        status: u16,
+        message: String,
+        code: Option<String>,
+    },
     #[error("rate limited{}", match .retry_after {
         Some(d) => format!(" (retry after {}s)", d.as_secs()),
         None => String::new(),
@@ -54,12 +62,42 @@ pub enum EngineError {
     UnsupportedRequest(String),
 }
 
+impl EngineError {
+    /// A provider's 4xx answer. Only `error.message` and `error.code` of the
+    /// body are used, and neither for 401 and 403: those texts can quote parts
+    /// of the API key.
+    pub fn upstream_rejected(status: u16, body: &str) -> Self {
+        let error = match status {
+            401 | 403 => None,
+            _ => serde_json::from_str::<serde_json::Value>(body).ok(),
+        };
+        let field = |name: &str, max: usize| {
+            let text = error.as_ref()?.get("error")?.get(name)?.as_str()?;
+            let printable = text.replace(|c: char| c.is_control(), " ");
+            let short: String = printable.trim().chars().take(max).collect();
+            (!short.is_empty()).then_some(short)
+        };
+        Self::UpstreamRejected {
+            status,
+            message: match status {
+                401 | 403 => "credentials refused".into(),
+                _ => field("message", 1000)
+                    .unwrap_or_else(|| "the upstream gave no usable reason".into()),
+            },
+            code: field("code", 100),
+        }
+    }
+}
+
+/// Whether another target of a route may still serve the request.
 pub fn is_retryable(err: &EngineError) -> bool {
     matches!(
         err,
         EngineError::Timeout
             | EngineError::Network(_)
             | EngineError::UpstreamServerError { .. }
+            // Another provider may know the model or allow the parameter.
+            | EngineError::UpstreamRejected { .. }
             | EngineError::RateLimited { .. }
             | EngineError::ModelUnavailable(_) // new in 2G — eviction makes retry meaningful
     )
@@ -79,6 +117,17 @@ pub enum ApiError {
         requested: String,
         available: Vec<String>,
     },
+    #[error("context length exceeded: requested {requested}, max {max}")]
+    ContextLengthExceeded { requested: usize, max: usize },
+    /// What a cloud provider's 4xx means for the client.
+    #[error("{message}")]
+    UpstreamRejected {
+        status: StatusCode,
+        message: String,
+        code: Option<String>,
+    },
+    #[error("upstream rate limited")]
+    RateLimited { retry_after_secs: Option<u64> },
     #[error("internal error: {0}")]
     Internal(String),
     #[error("{0}")]
@@ -86,7 +135,7 @@ pub enum ApiError {
     #[error("service unavailable: {message}")]
     ServiceUnavailable {
         message: String,
-        retry_after_secs: Option<u32>,
+        retry_after_secs: Option<u64>,
     },
 }
 
@@ -121,9 +170,9 @@ impl From<EngineError> for ApiError {
                 tracing::error!(error = %msg, "inference failed");
                 ApiError::Internal("internal server error".into())
             }
-            EngineError::ContextLengthExceeded { requested, max } => ApiError::BadRequest(format!(
-                "context length exceeded: requested {requested}, max {max}"
-            )),
+            EngineError::ContextLengthExceeded { requested, max } => {
+                ApiError::ContextLengthExceeded { requested, max }
+            }
             EngineError::Timeout => ApiError::BadGateway("upstream request timed out".into()),
             EngineError::Network(msg) => {
                 tracing::error!(error = %msg, "upstream network error");
@@ -133,7 +182,36 @@ impl From<EngineError> for ApiError {
                 tracing::error!(status = status, body = %body, "upstream server error");
                 ApiError::BadGateway(format!("upstream error {status}"))
             }
-            EngineError::RateLimited { .. } => ApiError::BadGateway("upstream rate limited".into()),
+            EngineError::UpstreamRejected {
+                status,
+                message,
+                code,
+            } => match status {
+                400 | 404 | 413 | 422 => ApiError::UpstreamRejected {
+                    status: StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+                    message,
+                    code,
+                },
+                401 | 403 => {
+                    tracing::error!(status, "upstream refused the configured credentials");
+                    ApiError::UpstreamRejected {
+                        status: StatusCode::BAD_GATEWAY,
+                        message: "the upstream refused Flarion's credentials for this model".into(),
+                        code: None,
+                    }
+                }
+                _ => {
+                    tracing::error!(status, error = %message, "upstream rejected the request");
+                    ApiError::UpstreamRejected {
+                        status: StatusCode::BAD_GATEWAY,
+                        message: format!("upstream error {status}"),
+                        code: None,
+                    }
+                }
+            },
+            EngineError::RateLimited { retry_after } => ApiError::RateLimited {
+                retry_after_secs: retry_after.map(|d| d.as_secs()),
+            },
             EngineError::AllBackendsFailed { route_id, attempts } => {
                 let summary = attempts
                     .iter()
@@ -180,10 +258,11 @@ impl From<EngineError> for ApiError {
     }
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let (status, error_type, code, retry_after) = match &self {
-            ApiError::BadRequest(_) => (
+impl ApiError {
+    /// Status, OpenAI error type, error code and seconds for `Retry-After`.
+    fn parts(&self) -> (StatusCode, &'static str, &str, Option<u64>) {
+        match self {
+            ApiError::BadRequest(_) | ApiError::ContextLengthExceeded { .. } => (
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",
                 "bad_request",
@@ -197,6 +276,21 @@ impl IntoResponse for ApiError {
                 "invalid_request_error",
                 "model_not_found",
                 None,
+            ),
+            ApiError::UpstreamRejected { status, code, .. } if status.is_client_error() => (
+                *status,
+                "invalid_request_error",
+                code.as_deref().unwrap_or("upstream_rejected"),
+                None,
+            ),
+            ApiError::UpstreamRejected { status, .. } => {
+                (*status, "server_error", "upstream_error", None)
+            }
+            ApiError::RateLimited { retry_after_secs } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "rate_limit_exceeded",
+                *retry_after_secs,
             ),
             ApiError::Internal(_) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -218,17 +312,39 @@ impl IntoResponse for ApiError {
                 "service_unavailable",
                 *retry_after_secs,
             ),
-        };
+        }
+    }
 
-        let body = json!({
+    /// The OpenAI error envelope.
+    pub fn openai_body(&self) -> serde_json::Value {
+        let (_, error_type, code, _) = self.parts();
+        json!({
             "error": {
                 "message": self.to_string(),
                 "type": error_type,
                 "code": code,
             }
-        });
+        })
+    }
 
-        let mut resp = (status, Json(body)).into_response();
+    /// What may be said about an error after the stream has started. Most
+    /// failures stay opaque there.
+    pub fn for_running_stream(self) -> Self {
+        match self {
+            ApiError::BadRequest(_)
+            | ApiError::ContextLengthExceeded { .. }
+            | ApiError::UpstreamRejected { .. }
+            | ApiError::RateLimited { .. }
+            | ApiError::ServiceUnavailable { .. } => self,
+            _ => ApiError::BadGateway("upstream streaming error".into()),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, _, _, retry_after) = self.parts();
+        let mut resp = (status, Json(self.openai_body())).into_response();
         if let Some(secs) = retry_after
             && let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string())
         {
@@ -284,7 +400,15 @@ mod tests {
             max: 4096,
         };
         let api_err: ApiError = engine_err.into();
-        assert!(matches!(api_err, ApiError::BadRequest(_)));
+        assert_eq!(
+            api_err.openai_body(),
+            json!({"error": {
+                "message": "context length exceeded: requested 8000, max 4096",
+                "type": "invalid_request_error",
+                "code": "bad_request",
+            }})
+        );
+        assert_eq!(api_err.into_response().status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -381,13 +505,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_rate_limited_returns_502() {
+    async fn test_rate_limited_returns_429_with_retry_after() {
         let api: ApiError = EngineError::RateLimited {
             retry_after: Some(std::time::Duration::from_secs(5)),
         }
         .into();
+        assert_eq!(api.openai_body()["error"]["type"], "rate_limit_error");
+        assert_eq!(api.openai_body()["error"]["code"], "rate_limit_exceeded");
         let response = api.into_response();
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "5");
+    }
+
+    fn rejected(status: u16, body: &str) -> (StatusCode, serde_json::Value) {
+        let api: ApiError = EngineError::upstream_rejected(status, body).into();
+        let json = api.openai_body()["error"].clone();
+        (api.into_response().status(), json)
+    }
+
+    #[test]
+    fn upstream_4xx_keeps_status_message_and_code_when_the_request_is_at_fault() {
+        let body = r#"{"error":{"message":"no such\nmodel","code":"model_not_found"}}"#;
+        for status in [400, 404, 413, 422] {
+            let (got, error) = rejected(status, body);
+            assert_eq!(got.as_u16(), status);
+            assert_eq!(
+                error,
+                json!({"message": "no such model", "type": "invalid_request_error", "code": "model_not_found"})
+            );
+        }
+        let (got, error) = rejected(418, body);
+        assert_eq!(got, StatusCode::BAD_GATEWAY);
+        assert_eq!(error["message"], "upstream error 418");
+        assert_eq!(error["type"], "server_error");
+    }
+
+    #[test]
+    fn upstream_messages_are_bounded_and_never_the_raw_body() {
+        let long = json!({"error": {"message": "x".repeat(5000)}}).to_string();
+        assert_eq!(rejected(400, &long).1["message"], "x".repeat(1000));
+        for body in [
+            "<html>secret page</html>",
+            "",
+            r#"{"error":"text"}"#,
+            r#"{"detail":"x"}"#,
+        ] {
+            let (status, error) = rejected(400, body);
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                error["message"], "the upstream gave no usable reason",
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn refused_credentials_drop_the_provider_text_at_once() {
+        for status in [401, 403] {
+            let err = EngineError::upstream_rejected(
+                status,
+                r#"{"error":{"message":"bad key sk-abc","code":"sk-abc"}}"#,
+            );
+            assert!(!format!("{err} {err:?}").contains("sk-abc"));
+            let api: ApiError = err.into();
+            assert_eq!(
+                api.to_string(),
+                "the upstream refused Flarion's credentials for this model"
+            );
+            assert_eq!(api.into_response().status(), StatusCode::BAD_GATEWAY);
+        }
     }
 
     #[test]

@@ -158,6 +158,22 @@ impl SseBody {
 }
 
 async fn stream(backend: Arc<dyn InferenceBackend>, extra: serde_json::Value) -> SseBody {
+    let (status, text) = stream_text(backend, extra).await;
+    assert_eq!(status, StatusCode::OK);
+    SseBody {
+        data: text
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(String::from)
+            .collect(),
+        error: text.contains("event: error"),
+    }
+}
+
+async fn stream_text(
+    backend: Arc<dyn InferenceBackend>,
+    extra: serde_json::Value,
+) -> (StatusCode, String) {
     let mut body = serde_json::json!({
         "model": "mock", "stream": true,
         "messages": [{"role": "user", "content": "hi"}],
@@ -170,20 +186,21 @@ async fn stream(backend: Arc<dyn InferenceBackend>, extra: serde_json::Value) ->
         .body(Body::from(body.to_string()))
         .unwrap();
     let resp = build_app_with_backend(backend).oneshot(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
+    let status = resp.status();
     let mut text = String::new();
     let mut chunks = resp.into_body().into_data_stream();
     while let Some(chunk) = chunks.next().await {
         text.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
     }
-    SseBody {
-        data: text
-            .lines()
-            .filter_map(|l| l.strip_prefix("data: "))
-            .map(String::from)
-            .collect(),
-        error: text.contains("event: error"),
-    }
+    (status, text)
+}
+
+/// A stream that fails before its first output is an ordinary error response.
+async fn assert_502(backend: Arc<dyn InferenceBackend>) {
+    let (status, text) = stream_text(backend, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(body["error"]["type"], "server_error");
 }
 
 /// A cloud backend talking to a mock upstream that streams `sse`.
@@ -313,12 +330,12 @@ async fn openai_truncated_or_failed_streams_are_errors() {
         OPENAI_TEXT.to_string(),
         format!("{OPENAI_TEXT}data: [DONE]\n\n"),
         format!("{OPENAI_TEXT}{error}"),
-        String::new(),
     ] {
         let (backend, _server) = cloud("openai", &sse).await;
         let body = stream(backend, serde_json::json!({})).await;
         assert!(body.error && !body.done(), "{sse:?} gave {:?}", body.data);
     }
+    assert_502(cloud("openai", "").await.0).await;
 }
 
 const ANTHROPIC_TEXT: &str = concat!(
@@ -354,12 +371,12 @@ async fn anthropic_truncated_or_failed_streams_are_errors() {
     for sse in [
         ANTHROPIC_TEXT.to_string(),
         format!("{ANTHROPIC_TEXT}{error}"),
-        String::new(),
     ] {
         let (backend, _server) = cloud("anthropic", &sse).await;
         let body = stream(backend, serde_json::json!({})).await;
         assert!(body.error && !body.done(), "{sse:?} gave {:?}", body.data);
     }
+    assert_502(cloud("anthropic", "").await.0).await;
 }
 
 /// An upstream whose connection breaks in the middle of the body.
@@ -379,4 +396,159 @@ async fn a_broken_upstream_connection_is_an_error() {
         let body = stream(backend, serde_json::json!({})).await;
         assert!(body.error && !body.done(), "{kind}: {:?}", body.data);
     }
+}
+
+/// A chunk with this delta, as OpenAI-style JSON.
+fn chunk(delta: serde_json::Value, finish: Option<&str>) -> ChatCompletionChunk {
+    serde_json::from_value(serde_json::json!({
+        "id": "c", "object": "chat.completion.chunk", "created": 1, "model": "mock",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+    }))
+    .unwrap()
+}
+
+const NOW: Duration = Duration::ZERO;
+
+fn role() -> ChatCompletionChunk {
+    chunk(serde_json::json!({"role": "assistant"}), None)
+}
+
+fn text(content: &str) -> ChatCompletionChunk {
+    chunk(serde_json::json!({"content": content}), None)
+}
+
+fn overflow() -> EngineError {
+    EngineError::ContextLengthExceeded {
+        requested: 5000,
+        max: 4096,
+    }
+}
+
+fn script(
+    chunks: Vec<(Duration, ChatCompletionChunk)>,
+    end: Result<(), EngineError>,
+) -> Arc<MockBackend> {
+    Arc::new(MockBackend::streaming_script("mock", chunks, end))
+}
+
+/// Local models announce the role before they check the context length.
+#[tokio::test]
+async fn an_error_after_the_role_chunk_still_sets_the_status() {
+    let backend = script(vec![(NOW, role())], Err(overflow()));
+    let (status, body) = stream_text(backend, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(
+        body["error"]["message"],
+        "context length exceeded: requested 5000, max 4096"
+    );
+}
+
+#[tokio::test]
+async fn errors_after_output_keep_their_type_when_the_client_can_act_on_them() {
+    let limited = EngineError::RateLimited { retry_after: None };
+    for (err, message, code) in [
+        (
+            overflow(),
+            "context length exceeded: requested 5000, max 4096",
+            "bad_request",
+        ),
+        (limited, "upstream rate limited", "rate_limit_exceeded"),
+        (
+            EngineError::InferenceFailed("secret".into()),
+            "upstream streaming error",
+            "upstream_error",
+        ),
+    ] {
+        let backend = script(vec![(NOW, role()), (NOW, text("Hi"))], Err(err));
+        let body = stream(backend, serde_json::json!({})).await;
+        assert!(body.error && !body.done());
+        let events = body.json();
+        assert_eq!(events[0]["choices"][0]["delta"]["role"], "assistant");
+        assert_eq!(events[1]["choices"][0]["delta"]["content"], "Hi");
+        assert_eq!(events[2]["error"]["message"], message);
+        assert_eq!(events[2]["error"]["code"], code);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_status_line_waits_only_so_long() {
+    async fn head_after(backend: Arc<MockBackend>) -> (Duration, StatusCode, String) {
+        let start = tokio::time::Instant::now();
+        let req = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(chat_request_body(true)))
+            .unwrap();
+        let resp = build_app_with_backend(backend).oneshot(req).await.unwrap();
+        let (waited, status) = (start.elapsed(), resp.status());
+        let mut text = String::new();
+        let mut chunks = resp.into_body().into_data_stream();
+        while let Some(chunk) = chunks.next().await {
+            text.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+        }
+        (waited, status, text)
+    }
+    let ms = Duration::from_millis;
+
+    // Silent for 6 s: the headers go out after 5 s, the error follows as SSE.
+    let silent = MockBackend::timing_out("mock", ms(6000));
+    let (waited, status, body) = head_after(Arc::new(silent)).await;
+    assert!(waited >= ms(5000) && waited < ms(5100), "{waited:?}");
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("event: error"), "{body}");
+    assert!(body.contains("upstream streaming error"), "{body}");
+
+    // A long prompt: only the role chunk, then nothing for 3 s.
+    let chunks = vec![
+        (ms(100), role()),
+        (ms(3000), text("Hi")),
+        (NOW, chunk(serde_json::json!({}), Some("stop"))),
+    ];
+    let (waited, status, body) = head_after(script(chunks, Ok(()))).await;
+    assert!(waited >= ms(600) && waited < ms(700), "{waited:?}");
+    assert_eq!(status, StatusCode::OK);
+    let (role_at, text_at) = (body.find("\"role\""), body.find("\"Hi\""));
+    assert!(role_at.is_some() && role_at < text_at, "{body}");
+    assert!(body.trim_end().ends_with("[DONE]"), "{body}");
+}
+
+#[tokio::test]
+async fn a_client_that_leaves_during_the_wait_is_counted_as_canceled() {
+    use flarion::admin::{state::AdminState, types::RequestEvent};
+    let mut registry = BackendRegistry::new();
+    let silent = MockBackend::timing_out("mock", Duration::from_secs(60));
+    registry.insert("mock".into(), Arc::new(silent));
+    let registry = Arc::new(registry);
+    let config = Arc::new(flarion::config::FlarionConfig::default());
+    let admin = Arc::new(AdminState::new(
+        registry.clone(),
+        Vec::new(),
+        config.clone(),
+        "127.0.0.1:0".into(),
+        100,
+    ));
+    let app = flarion::server::create_router_with_admin(
+        registry,
+        admin.clone(),
+        &config.server,
+        &config.metrics,
+        None,
+    );
+    let req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(chat_request_body(true)))
+        .unwrap();
+    let gone = tokio::time::timeout(Duration::from_millis(100), app.oneshot(req)).await;
+    assert!(gone.is_err(), "the response must still be held back");
+    assert_eq!(admin.tracker.in_flight("mock"), 0);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let events = admin.tracker.tail(10).await;
+    assert!(
+        matches!(
+            events[..],
+            [RequestEvent::Started { .. }, RequestEvent::Canceled { .. }]
+        ),
+        "{events:?}"
+    );
 }

@@ -34,6 +34,11 @@ pub enum MockBehavior {
         chunks: Vec<String>,
         per_chunk_delay: Duration,
     },
+    /// Send each chunk after its delay, then finish or fail.
+    StreamScript {
+        chunks: Vec<(Duration, ChatCompletionChunk)>,
+        end: Option<Arc<EngineError>>,
+    },
 }
 
 pub struct MockBackend {
@@ -140,6 +145,21 @@ impl MockBackend {
         )
     }
 
+    /// Send `chunks`, each after its delay, then end with `end`.
+    pub fn streaming_script(
+        id: &str,
+        chunks: Vec<(Duration, ChatCompletionChunk)>,
+        end: Result<(), EngineError>,
+    ) -> Self {
+        Self::new(
+            id,
+            MockBehavior::StreamScript {
+                chunks,
+                end: end.err().map(Arc::new),
+            },
+        )
+    }
+
     pub fn cancel_observed(&self) -> bool {
         self.cancel_observed.load(Ordering::SeqCst)
     }
@@ -184,6 +204,15 @@ impl MockBackend {
             EngineError::UpstreamServerError { status, body } => EngineError::UpstreamServerError {
                 status: *status,
                 body: body.clone(),
+            },
+            EngineError::UpstreamRejected {
+                status,
+                message,
+                code,
+            } => EngineError::UpstreamRejected {
+                status: *status,
+                message: message.clone(),
+                code: code.clone(),
             },
             EngineError::ModelLoadFailed(msg) => EngineError::ModelLoadFailed(msg.clone()),
             EngineError::ModelNotFound(msg) => EngineError::ModelNotFound(msg.clone()),
@@ -232,7 +261,8 @@ impl InferenceBackend for MockBackend {
             }
             MockBehavior::StreamChunks { .. }
             | MockBehavior::StreamThenError { .. }
-            | MockBehavior::StreamPaced { .. } => Err(EngineError::InferenceFailed(
+            | MockBehavior::StreamPaced { .. }
+            | MockBehavior::StreamScript { .. } => Err(EngineError::InferenceFailed(
                 "streaming behavior invoked on non-streaming path".into(),
             )),
         }
@@ -309,6 +339,16 @@ impl InferenceBackend for MockBackend {
                 }
                 let _ = tx.send(chunk(&id, &self.id, None, Some("stop"))).await;
                 Ok(())
+            }
+            MockBehavior::StreamScript { chunks, end } => {
+                for (delay, chunk) in chunks {
+                    tokio::time::sleep(delay).await;
+                    if tx.send(chunk).await.is_err() {
+                        self.cancel_observed.store(true, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                }
+                end.map_or(Ok(()), |err| Err(Self::clone_err(&err)))
             }
         }
     }
