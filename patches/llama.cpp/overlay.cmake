@@ -11,16 +11,20 @@ endif()
 # three levels above its OUT_DIR and into deps/ and examples/ in there. Since
 # Rust 1.100 cargo creates no deps/, which makes the script fail. It also fails
 # on its own links when it runs again, because they dangle (libllama.so points
-# to a libllama.so.0 that is not there).
+# to a libllama.so.0 that is not there). This is part of the install step,
+# because the script configures CMake only once but installs on every run.
 if(BUILD_SHARED_LIBS)
   get_filename_component(link_dir "${CMAKE_BINARY_DIR}/../../../.." ABSOLUTE)
-  file(MAKE_DIRECTORY "${link_dir}/deps")
-  file(GLOB links "${link_dir}/lib*" "${link_dir}/deps/lib*" "${link_dir}/examples/lib*")
-  foreach(link IN LISTS links)
-    if(IS_SYMLINK "${link}" AND NOT EXISTS "${link}")
-      file(REMOVE "${link}")
-    endif()
-  endforeach()
+  install(CODE "set(link_dir \"${link_dir}\")")
+  install(CODE [[
+    file(MAKE_DIRECTORY "${link_dir}/deps")
+    file(GLOB links "${link_dir}/lib*" "${link_dir}/deps/lib*" "${link_dir}/examples/lib*")
+    foreach(link IN LISTS links)
+      if(IS_SYMLINK "${link}" AND NOT EXISTS "${link}")
+        file(REMOVE "${link}")
+      endif()
+    endforeach()
+  ]])
 endif()
 
 if(CMAKE_VERSION VERSION_LESS 3.19)
