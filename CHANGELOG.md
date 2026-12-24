@@ -31,6 +31,7 @@ All notable changes to Flarion. Format loosely follows [Keep a Changelog](https:
 - A model that is unloading keeps its VRAM reservation until the memory is free, so a new request cannot load a second copy next to it.
 - JSON schemas with self-referencing or very deep `$ref` chains get a `400`. They could crash the server.
 - Speculative decoding is off for recurrent and hybrid models, which cannot undo rejected drafts.
+- With `parallel_slots > 1`, recurrent and hybrid models (and those with `swa_full = false`) copied a shared prompt prefix together with the other user's newest state, which leaked into the reply. They now share a prefix only when it matches completely.
 - Cloud streams that break off or report an error no longer end in a clean `[DONE]`.
 - Streamed requests are recorded with their real token counts instead of 0.
 

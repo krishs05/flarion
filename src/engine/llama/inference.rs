@@ -290,11 +290,17 @@ impl SpecBackoff {
     }
 }
 
-/// `None` for models that cannot take back a rejected draft: recurrent state
-/// has no per-token history, and without `swa_full` a sliding window has
-/// already dropped the tokens a shorter sequence needs.
+/// Whether a computed sequence can be cut back to any shorter prefix, or that
+/// prefix copied to another slot. Recurrent state has no per-token history, and
+/// without `swa_full` a sliding window has already dropped the tokens a shorter
+/// sequence needs.
+fn can_use_partial_prefix(config: &ModelConfig, model: &LlamaModel) -> bool {
+    !(model.is_recurrent() || model.is_hybrid() || config.swa_full == Some(false))
+}
+
+/// `None` for models that cannot take back a rejected draft.
 fn speculator_for(config: &ModelConfig, model: &LlamaModel) -> Option<Speculator> {
-    if model.is_recurrent() || model.is_hybrid() || config.swa_full == Some(false) {
+    if !can_use_partial_prefix(config, model) {
         return None;
     }
     Speculator::for_model(config)
@@ -574,22 +580,25 @@ pub(super) struct SlotAdmissionPlan {
 /// Select an idle destination slot and optional zero-copy prefix donor across
 /// all slots. Prefers an idle slot with the longest prefix match (in-place
 /// reuse); otherwise forks from the best active donor onto the LRU idle slot.
+///
+/// Without `partial_ok` (see `can_use_partial_prefix`) a slot only counts when
+/// the prompt continues everything that slot holds.
 pub(super) fn pick_batch_slot_and_donor(
     slot_tokens: &[&[LlamaToken]],
     slot_idle: &[bool],
     slot_last_used: &[u64],
     prompt: &[LlamaToken],
+    partial_ok: bool,
 ) -> Option<SlotAdmissionPlan> {
     let mut best_idle_lru: Option<(usize, u64)> = None;
     let mut best_idle_match: Option<(usize, usize, u64)> = None;
     let mut best_any_match: Option<(usize, usize)> = None;
 
     for idx in 0..slot_tokens.len() {
-        let prefix = if slot_tokens[idx].is_empty() {
-            0
-        } else {
-            reusable_prefix_len(slot_tokens[idx], prompt)
-        };
+        let mut prefix = reusable_prefix_len(slot_tokens[idx], prompt);
+        if !partial_ok && prefix != slot_tokens[idx].len() {
+            prefix = 0;
+        }
         if prefix > 0 && best_any_match.is_none_or(|(_, b)| prefix > b) {
             best_any_match = Some((idx, prefix));
         }
@@ -1425,6 +1434,12 @@ impl ModelAdapter for LlamaAdapter {
             has_chat_template,
             "model loaded successfully"
         );
+        if n_slots > 1 && !can_use_partial_prefix(config, &model) {
+            info!(
+                model_id = %config.id,
+                "this model cannot go back to an earlier token: parallel requests share a prompt prefix only when it matches a slot completely"
+            );
+        }
 
         let mut prefix_cache = PrefixCache::new(prefix_cache_slots);
         let mut ngram_pool = NgramPool::new(ngram_pool_cap);
@@ -2458,6 +2473,7 @@ fn admit_batch_command(
     };
 
     // Compute prefix match against all slots (idle + active donors).
+    let partial_ok = can_use_partial_prefix(config, model);
     slot_idle_flags.clear();
     slot_lru_ticks.clear();
     let plan = {
@@ -2467,7 +2483,7 @@ fn admit_batch_command(
             slot_idle_flags.push(matches!(s.phase, SlotPhase::Idle));
             slot_lru_ticks.push(s.last_used_tick);
         }
-        pick_batch_slot_and_donor(&refs, slot_idle_flags, slot_lru_ticks, &tokens)
+        pick_batch_slot_and_donor(&refs, slot_idle_flags, slot_lru_ticks, &tokens, partial_ok)
             .expect("caller verified at least one idle slot")
     };
 
@@ -2508,6 +2524,20 @@ fn admit_batch_command(
             }
             prefix_len = 0;
         }
+    }
+
+    // The state must end exactly where the prompt goes on. A hybrid model
+    // reports the older of its two halves as the maximum and the newer one as
+    // the minimum, so both are checked.
+    if !partial_ok
+        && prefix_len > 0
+        && (ctx.kv_cache_seq_pos_max(dst_seq) + 1 != prefix_len as i32
+            || ctx.kv_cache_seq_pos_min(dst_seq) >= prefix_len as i32)
+    {
+        warn!(model_id = %config.id, prefix_len, "copied state does not match its tokens; reading the whole prompt");
+        let _ = ctx.clear_kv_cache_seq(Some(dst_seq as u32), None, None);
+        slots[plan.dst_slot].tokens.clear();
+        prefix_len = 0;
     }
 
     let prefill_tokens = prompt_len - prefix_len;
@@ -3563,12 +3593,13 @@ mod perf_helper_tests {
         // All slots active -> None.
         let refs = [s0.as_slice(), s1.as_slice(), s2.as_slice()];
         assert!(
-            pick_batch_slot_and_donor(&refs, &[false, false, false], &[1, 2, 3], &query).is_none()
+            pick_batch_slot_and_donor(&refs, &[false, false, false], &[1, 2, 3], &query, true)
+                .is_none()
         );
 
         // Idle slot 0 matches 5 (leaves >= 1 token of 6-token query) -> in-place reuse.
-        let plan =
-            pick_batch_slot_and_donor(&refs, &[true, true, true], &[10, 5, 1], &query).unwrap();
+        let plan = pick_batch_slot_and_donor(&refs, &[true, true, true], &[10, 5, 1], &query, true)
+            .unwrap();
         assert_eq!(
             plan,
             SlotAdmissionPlan {
@@ -3580,7 +3611,8 @@ mod perf_helper_tests {
 
         // Active slot 0 has strictly longer match (5 vs idle slot 1's 3) -> fork onto LRU idle slot 2.
         let plan =
-            pick_batch_slot_and_donor(&refs, &[false, true, true], &[10, 8, 2], &query).unwrap();
+            pick_batch_slot_and_donor(&refs, &[false, true, true], &[10, 8, 2], &query, true)
+                .unwrap();
         assert_eq!(
             plan,
             SlotAdmissionPlan {
@@ -3592,8 +3624,9 @@ mod perf_helper_tests {
 
         // No prefix matches anywhere -> fresh prefill onto LRU idle slot 2.
         let unrelated = toks(&[100, 101, 102]);
-        let plan = pick_batch_slot_and_donor(&refs, &[false, true, true], &[10, 8, 2], &unrelated)
-            .unwrap();
+        let plan =
+            pick_batch_slot_and_donor(&refs, &[false, true, true], &[10, 8, 2], &unrelated, true)
+                .unwrap();
         assert_eq!(
             plan,
             SlotAdmissionPlan {
@@ -3602,6 +3635,44 @@ mod perf_helper_tests {
                 prefix_len: 0,
             }
         );
+    }
+
+    #[test]
+    fn pick_batch_slot_and_donor_needs_a_complete_match_without_partial_prefixes() {
+        let query = toks(&[1, 2, 3, 4, 5, 6]);
+        let partial = toks(&[1, 2, 3, 9]);
+        let whole = toks(&[1, 2, 3, 4]);
+        let none = SlotAdmissionPlan {
+            dst_slot: 1,
+            donor_slot: None,
+            prefix_len: 0,
+        };
+
+        // Neither an active nor an idle slot may be cut back or copied in part,
+        // not even by the one token an identical prompt has to decode again.
+        for other in [&partial, &query] {
+            for idle in [false, true] {
+                let refs = [other.as_slice(), &[]];
+                let plan = pick_batch_slot_and_donor(&refs, &[idle, true], &[2, 1], &query, false)
+                    .unwrap();
+                assert_eq!(plan, none);
+            }
+        }
+
+        // A slot the prompt continues is used, in place or as a donor.
+        let refs = [whole.as_slice(), partial.as_slice()];
+        for (idle, dst_slot) in [(true, 0), (false, 1)] {
+            let plan =
+                pick_batch_slot_and_donor(&refs, &[idle, true], &[2, 1], &query, false).unwrap();
+            assert_eq!(
+                plan,
+                SlotAdmissionPlan {
+                    dst_slot,
+                    donor_slot: Some(0),
+                    prefix_len: 4,
+                }
+            );
+        }
     }
 
     #[test]
