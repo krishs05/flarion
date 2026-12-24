@@ -117,7 +117,7 @@ pub enum ApiError {
         requested: String,
         available: Vec<String>,
     },
-    #[error("context length exceeded: requested {requested}, max {max}")]
+    #[error("invalid request: context length exceeded: requested {requested}, max {max}")]
     ContextLengthExceeded { requested: usize, max: usize },
     /// What a cloud provider's 4xx means for the client.
     #[error("{message}")]
@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(
             api_err.openai_body(),
             json!({"error": {
-                "message": "context length exceeded: requested 8000, max 4096",
+                "message": "invalid request: context length exceeded: requested 8000, max 4096",
                 "type": "invalid_request_error",
                 "code": "bad_request",
             }})

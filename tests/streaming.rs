@@ -441,7 +441,7 @@ async fn an_error_after_the_role_chunk_still_sets_the_status() {
     assert_eq!(body["error"]["type"], "invalid_request_error");
     assert_eq!(
         body["error"]["message"],
-        "context length exceeded: requested 5000, max 4096"
+        "invalid request: context length exceeded: requested 5000, max 4096"
     );
 }
 
@@ -451,7 +451,7 @@ async fn errors_after_output_keep_their_type_when_the_client_can_act_on_them() {
     for (err, message, code) in [
         (
             overflow(),
-            "context length exceeded: requested 5000, max 4096",
+            "invalid request: context length exceeded: requested 5000, max 4096",
             "bad_request",
         ),
         (limited, "upstream rate limited", "rate_limit_exceeded"),
