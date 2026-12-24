@@ -1,8 +1,8 @@
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::from_fn_with_state;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use metrics_exporter_prometheus::PrometheusHandle;
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,7 +43,13 @@ fn build_cors_layer(server: &ServerConfig) -> CorsLayer {
         return CorsLayer::new()
             .allow_origin(origins)
             .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-            .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+            .allow_headers([
+                header::CONTENT_TYPE,
+                header::AUTHORIZATION,
+                HeaderName::from_static("x-api-key"),
+                HeaderName::from_static("anthropic-version"),
+                HeaderName::from_static("anthropic-beta"),
+            ]);
     }
     if server.binds_loopback() {
         return CorsLayer::permissive();
@@ -53,7 +59,7 @@ fn build_cors_layer(server: &ServerConfig) -> CorsLayer {
 
 /// Build the API sub-router with state already resolved to `Router<()>`.
 ///
-/// Mounts `/health`, `/v1/models`, `/v1/chat/completions`, and — when
+/// Mounts `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/messages`, and — when
 /// `metrics_cfg` says so — the metrics endpoint on the main listener.
 /// Returning `Router<()>` lets callers merge additional routers (e.g. admin)
 /// before adding shared middleware layers.
@@ -68,7 +74,9 @@ fn api_sub_router(
         .route(
             "/v1/chat/completions",
             post(crate::api::chat::chat_completions),
-        );
+        )
+        .route("/v1/messages", post(crate::api::messages::messages))
+        .route("/v1/messages/{*rest}", any(crate::api::messages::not_found));
 
     // Only mount /metrics here if no dedicated bind is configured; otherwise
     // main.rs owns a separate listener and gates it accordingly.

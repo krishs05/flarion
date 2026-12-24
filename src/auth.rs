@@ -32,32 +32,31 @@ pub async fn auth_middleware(
         return next.run(request).await;
     }
 
-    let header_value = request
-        .headers()
+    // OpenAI clients send the first, Anthropic clients either; one valid key
+    // is enough.
+    let headers = request.headers();
+    let bearer = headers
         .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-
-    let presented_key = header_value
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::as_bytes);
+        .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
+    let api_key = headers.get("x-api-key").map(|v| v.as_bytes());
 
     // Walk every configured key without short-circuiting: `ct_eq` is
     // per-comparison constant-time, and folding the Choice values with OR
     // makes the total iteration time independent of which (or whether any)
     // key matched — so timing can't reveal a key's position in the list.
-    let valid = match presented_key {
-        Some(presented) => {
-            let mut matched = subtle::Choice::from(0u8);
-            for k in state.api_keys.iter() {
-                matched |= k.as_bytes().ct_eq(presented);
-            }
-            bool::from(matched)
+    let mut matched = subtle::Choice::from(0u8);
+    for presented in [bearer, api_key].into_iter().flatten() {
+        for k in state.api_keys.iter() {
+            matched |= k.as_bytes().ct_eq(presented);
         }
-        None => false,
-    };
+    }
 
-    if valid {
+    if bool::from(matched) {
         next.run(request).await
+    } else if path == "/v1/messages" || path.starts_with("/v1/messages/") {
+        let body =
+            crate::api::messages::error_body("authentication_error", "missing or invalid API key");
+        (StatusCode::UNAUTHORIZED, Json(body)).into_response()
     } else {
         let body = json!({
             "error": {
@@ -205,6 +204,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn either_header_may_carry_the_key() {
+        for (bearer, api_key, expected) in [
+            (None, Some("good"), StatusCode::OK),
+            (Some("bad"), Some("good"), StatusCode::OK),
+            (Some("good"), Some("bad"), StatusCode::OK),
+            (None, Some("bad"), StatusCode::UNAUTHORIZED),
+            (None, Some(""), StatusCode::UNAUTHORIZED),
+            (Some("bad"), Some("bad"), StatusCode::UNAUTHORIZED),
+        ] {
+            let mut request = HttpRequest::builder().uri("/v1/models");
+            if let Some(key) = bearer {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {key}"));
+            }
+            if let Some(key) = api_key {
+                request = request.header("x-api-key", key);
+            }
+            let resp = router_with_auth(vec!["other".into(), "good".into()])
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected, "{bearer:?} {api_key:?}");
+        }
     }
 
     #[tokio::test]

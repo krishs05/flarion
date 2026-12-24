@@ -294,6 +294,11 @@ impl ChatStream {
         })
     }
 
+    /// Give up on a reply that cannot be passed on, and count it as failed.
+    pub(crate) async fn fail(mut self, err: ApiError) {
+        self.close(Some(&err)).await;
+    }
+
     async fn close(&mut self, err: Option<&ApiError>) {
         let usage = self.usage_chunk.as_ref().and_then(|c| c.usage.as_ref());
         if let Some(guard) = self.guard.take() {

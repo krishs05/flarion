@@ -327,6 +327,21 @@ impl ApiError {
         })
     }
 
+    pub fn status(&self) -> StatusCode {
+        self.parts().0
+    }
+
+    /// The error as a response with this body.
+    pub fn respond_with(&self, body: serde_json::Value) -> Response {
+        let (status, _, _, retry_after) = self.parts();
+        let mut resp = (status, Json(body)).into_response();
+        if let Some(secs) = retry_after {
+            resp.headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, secs.into());
+        }
+        resp
+    }
+
     /// What may be said about an error after the stream has started. Most
     /// failures stay opaque there.
     pub fn for_running_stream(self) -> Self {
@@ -343,15 +358,7 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let (status, _, _, retry_after) = self.parts();
-        let mut resp = (status, Json(self.openai_body())).into_response();
-        if let Some(secs) = retry_after
-            && let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string())
-        {
-            resp.headers_mut()
-                .insert(axum::http::header::RETRY_AFTER, v);
-        }
-        resp
+        self.respond_with(self.openai_body())
     }
 }
 

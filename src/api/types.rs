@@ -25,6 +25,15 @@ pub struct ChatCompletionRequest {
     pub parallel_tool_calls: Option<bool>,
     /// Which of the values above the client left out.
     pub defaulted: Defaulted,
+    /// Set when the request came in through `/v1/messages`.
+    pub messages_api: Option<MessagesApi>,
+}
+
+/// What a `/v1/messages` request carries that only Anthropic understands.
+#[derive(Debug, Clone, Default)]
+pub struct MessagesApi {
+    /// A line for Anthropic's accounting, taken out of the system prompt.
+    pub billing_header: Option<String>,
 }
 
 /// Values that Flarion filled in because the client sent none. Some cloud
@@ -136,6 +145,7 @@ impl Default for ChatCompletionRequest {
             tool_choice: None,
             parallel_tool_calls: None,
             defaulted: Defaulted::default(),
+            messages_api: None,
         }
     }
 }
@@ -214,15 +224,7 @@ impl TryFrom<RawChatRequest> for ChatCompletionRequest {
         }
 
         let tools = raw.tools.unwrap_or_default();
-        match &raw.tool_choice {
-            Some(ToolChoice::Required) if tools.is_empty() => {
-                return Err("tool_choice: 'required' needs at least one tool".into());
-            }
-            Some(ToolChoice::Function(name)) if !tools.iter().any(|t| t.function.name == *name) => {
-                return Err(format!("tool_choice: no tool is named '{name}'"));
-            }
-            _ => {}
-        }
+        check_tool_choice(raw.tool_choice.as_ref(), &tools)?;
 
         let defaults = Self::default();
         let max_tokens = raw.max_completion_tokens.or(raw.max_tokens);
@@ -260,7 +262,21 @@ impl TryFrom<RawChatRequest> for ChatCompletionRequest {
             tool_choice: raw.tool_choice,
             parallel_tool_calls: raw.parallel_tool_calls,
             defaulted,
+            messages_api: None,
         })
+    }
+}
+
+/// A forced tool call needs a tool to call.
+pub(crate) fn check_tool_choice(choice: Option<&ToolChoice>, tools: &[Tool]) -> Result<(), String> {
+    match choice {
+        Some(ToolChoice::Required) if tools.is_empty() => {
+            Err("tool_choice: 'required' needs at least one tool".into())
+        }
+        Some(ToolChoice::Function(name)) if !tools.iter().any(|t| t.function.name == *name) => {
+            Err(format!("tool_choice: no tool is named '{name}'"))
+        }
+        _ => Ok(()),
     }
 }
 

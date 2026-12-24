@@ -15,6 +15,7 @@ All notable changes to Flarion. Format loosely follows [Keep a Changelog](https:
 - Speculative decoding while batching (`parallel_slots > 1`) and for sampled, grammar-constrained and penalized requests. Drafts grow up to 32 tokens while they are accepted.
 - **Tool calling** for local models, OpenAI-compatible upstreams and Anthropic, streaming included.
 - `stop` as a string, content part lists, `null` for defaults, `max_completion_tokens`, `frequency_penalty`, `presence_penalty`, the `developer` role and `stream_options.include_usage`.
+- **`POST /v1/messages`**: Claude Code and Anthropic SDK clients work with every model and route. API keys are also accepted in the `x-api-key` header.
 - `max_messages` (default 10000) and `max_request_mb` (default 32) in `[server]`. They replace the fixed limits of 100 messages and 1 MiB, which long agent sessions exceeded.
 
 ### Changed

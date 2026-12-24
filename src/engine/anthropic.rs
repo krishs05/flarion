@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use eventsource_stream::Eventsource;
@@ -24,6 +25,7 @@ pub struct AnthropicBackend {
     api_key: String,
     client: reqwest::Client,
     max_tokens_cap: u32,
+    warned: AtomicBool,
 }
 
 impl AnthropicBackend {
@@ -61,7 +63,20 @@ impl AnthropicBackend {
             api_key,
             client,
             max_tokens_cap,
+            warned: AtomicBool::new(false),
         })
+    }
+
+    /// Say once per model what a client loses against a direct connection.
+    fn warn_about_translation(&self, request: &ChatCompletionRequest) {
+        if request.messages_api.is_some() && !self.warned.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                model = %self.id,
+                "/v1/messages requests to this Anthropic model are translated: prompt caching, \
+                 thinking and beta features are lost, so long sessions cost more than a direct \
+                 connection"
+            );
+        }
     }
 
     fn endpoint(&self) -> String {
@@ -112,7 +127,8 @@ struct AnthropicRequest {
     model: String,
     messages: Vec<AnthropicMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<String>,
+    /// A string, or text blocks.
+    system: Option<Value>,
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
@@ -273,6 +289,23 @@ fn to_anthropic_request(
             }),
         }
     }
+
+    let billing = req
+        .messages_api
+        .as_ref()
+        .and_then(|api| api.billing_header.as_ref());
+    let system = match billing {
+        // Where Anthropic's own client puts the line: first, in its own block.
+        Some(line) => {
+            let texts = [Some(line), system.as_ref()].into_iter().flatten();
+            Some(
+                texts
+                    .map(|text| json!({"type": "text", "text": text}))
+                    .collect(),
+            )
+        }
+        None => system.map(Value::String),
+    };
 
     let temperature = (!req.defaulted.temperature).then_some(req.temperature);
     let mut top_p = (!req.defaulted.top_p).then_some(req.top_p);
@@ -461,6 +494,7 @@ impl InferenceBackend for AnthropicBackend {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ChatCompletionResponse, EngineError> {
+        self.warn_about_translation(&request);
         let body = to_anthropic_request(&request, &self.upstream_model, false)?;
         let response = self
             .client
@@ -512,6 +546,7 @@ impl InferenceBackend for AnthropicBackend {
         request: ChatCompletionRequest,
         tx: tokio::sync::mpsc::Sender<ChatCompletionChunk>,
     ) -> Result<(), EngineError> {
+        self.warn_about_translation(&request);
         let body = to_anthropic_request(&request, &self.upstream_model, true)?;
         let response = self
             .client
@@ -721,7 +756,7 @@ mod tests {
     fn test_to_anthropic_extracts_system() {
         let req = make_req(vec![("system", "You are helpful."), ("user", "Hi")]);
         let translated = to_anthropic_request(&req, "claude-3-opus", false).unwrap();
-        assert_eq!(translated.system.as_deref(), Some("You are helpful."));
+        assert_eq!(translated.system, Some("You are helpful.".into()));
         assert_eq!(translated.messages.len(), 1);
         assert_eq!(translated.messages[0].role, "user");
         assert_eq!(translated.messages[0].content, "Hi");
@@ -735,7 +770,24 @@ mod tests {
             ("system", "Second."),
         ]);
         let translated = to_anthropic_request(&req, "x", false).unwrap();
-        assert_eq!(translated.system.as_deref(), Some("First.\n\nSecond."));
+        assert_eq!(translated.system, Some("First.\n\nSecond.".into()));
+    }
+
+    #[test]
+    fn the_billing_line_returns_as_the_first_system_block() {
+        let with_line = |messages| ChatCompletionRequest {
+            messages_api: Some(crate::api::types::MessagesApi {
+                billing_header: Some("x-anthropic-billing-header: v=1;".into()),
+            }),
+            ..make_req(messages)
+        };
+        let system = |req| to_anthropic_request(&req, "m", false).unwrap().system;
+        let line = json!({"type": "text", "text": "x-anthropic-billing-header: v=1;"});
+        assert_eq!(
+            system(with_line(vec![("system", "S"), ("user", "U")])),
+            Some(json!([line, {"type": "text", "text": "S"}]))
+        );
+        assert_eq!(system(with_line(vec![("user", "U")])), Some(json!([line])));
     }
 
     #[test]
