@@ -8,13 +8,14 @@ if(NOT PROJECT_NAME STREQUAL "ggml")
 endif()
 
 # llama-cpp-sys-2's build script links the shared libraries into the directory
-# three levels above its OUT_DIR and into deps/ in there. Since Rust 1.100 cargo
-# creates no deps/, and the links in both places dangle, which makes the script
-# fail when it runs a second time. Without this, cpu-dispatch does not build.
+# three levels above its OUT_DIR and into deps/ and examples/ in there. Since
+# Rust 1.100 cargo creates no deps/, which makes the script fail. It also fails
+# on its own links when it runs again, because they dangle (libllama.so points
+# to a libllama.so.0 that is not there).
 if(BUILD_SHARED_LIBS)
   get_filename_component(link_dir "${CMAKE_BINARY_DIR}/../../../.." ABSOLUTE)
   file(MAKE_DIRECTORY "${link_dir}/deps")
-  file(GLOB links "${link_dir}/lib*" "${link_dir}/deps/lib*")
+  file(GLOB links "${link_dir}/lib*" "${link_dir}/deps/lib*" "${link_dir}/examples/lib*")
   foreach(link IN LISTS links)
     if(IS_SYMLINK "${link}" AND NOT EXISTS "${link}")
       file(REMOVE "${link}")
