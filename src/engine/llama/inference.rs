@@ -4010,7 +4010,7 @@ mod perf_helper_tests {
             prompt_tokens: 0,
             max_tokens: 1,
             stop: Vec::new(),
-            sampler: LlamaSampler::greedy(),
+            sampler: Sampler::Greedy,
             decoder: encoding_rs::UTF_8.new_decoder(),
             text: ReplyText::default(),
             completion_tokens: 0,
