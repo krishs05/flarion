@@ -2,6 +2,7 @@ mod cpu;
 mod inference;
 mod protocol;
 mod reply_text;
+mod sampling;
 mod schema;
 mod suspend;
 mod template;

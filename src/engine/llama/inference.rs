@@ -15,7 +15,6 @@ use llama_cpp_2::llama_backend::LlamaBackend as LlamaCppBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
 use crate::api::types::{
@@ -27,6 +26,7 @@ use crate::error::EngineError;
 
 use super::protocol::{InFlightGuard, WorkerCommand};
 use super::reply_text::ReplyText;
+use super::sampling::{Sampler, build_sampler};
 use super::suspend::{
     Carried, CarrySlot, FileId, LoadArgs, LocalLimits, SavedSeq, SuspendGate, Wake,
 };
@@ -699,67 +699,8 @@ pub(super) fn resolve_grammar_gbnf(
 
 /// Whether `build_sampler` adds a grammar. Grammar samplers point into the
 /// model's vocabulary, so such a reply cannot outlive the loaded model.
-fn uses_grammar(request: &ChatCompletionRequest) -> bool {
+pub(super) fn uses_grammar(request: &ChatCompletionRequest) -> bool {
     !matches!(request.response_format, None | Some(ResponseFormat::Text))
-}
-
-pub(super) fn build_sampler(
-    model: &LlamaModel,
-    request: &ChatCompletionRequest,
-    config_seed: Option<u32>,
-) -> Result<LlamaSampler, EngineError> {
-    let mut samplers: Vec<LlamaSampler> = Vec::with_capacity(6);
-
-    if let Some(gbnf) = resolve_grammar_gbnf(request.response_format.as_ref())? {
-        let grammar_sampler = LlamaSampler::grammar(model, &gbnf, "root").map_err(|e| {
-            EngineError::InferenceFailed(format!("failed to initialize grammar sampler: {e}"))
-        })?;
-        samplers.push(grammar_sampler);
-    }
-
-    let repeat = request.repeat_penalty.unwrap_or(1.0);
-    let frequency = request.frequency_penalty.unwrap_or(0.0);
-    let presence = request.presence_penalty.unwrap_or(0.0);
-    if (repeat - 1.0).abs() > f32::EPSILON || frequency != 0.0 || presence != 0.0 {
-        samplers.push(LlamaSampler::penalties(
-            model.vocab().n_tokens(),
-            64,
-            repeat,
-            frequency,
-            presence,
-        ));
-    }
-
-    if request.temperature <= 0.0 {
-        if samplers.is_empty() {
-            return Ok(LlamaSampler::greedy());
-        }
-        samplers.push(LlamaSampler::greedy());
-        return Ok(LlamaSampler::chain(samplers, true));
-    }
-
-    if let Some(top_k) = request.top_k
-        && top_k > 0
-    {
-        samplers.push(LlamaSampler::top_k(top_k));
-    }
-
-    samplers.push(LlamaSampler::top_p(request.top_p, 1));
-
-    if let Some(min_p) = request.min_p
-        && min_p > 0.0
-    {
-        samplers.push(LlamaSampler::min_p(min_p, 1));
-    }
-
-    let seed = request
-        .seed
-        .or(config_seed)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().as_u128() as u32);
-    samplers.push(LlamaSampler::temp(request.temperature));
-    samplers.push(LlamaSampler::dist(seed));
-
-    Ok(LlamaSampler::chain(samplers, true))
 }
 
 pub(super) fn completion_id() -> String {
@@ -874,7 +815,7 @@ fn decode_piece(
 /// local model (`BackendAlreadyInitialized`).
 static LLAMA_CPP_BACKEND: Mutex<Option<&'static LlamaCppBackend>> = Mutex::new(None);
 
-fn llama_cpp_backend() -> Result<&'static LlamaCppBackend, EngineError> {
+pub(super) fn llama_cpp_backend() -> Result<&'static LlamaCppBackend, EngineError> {
     let mut guard = LLAMA_CPP_BACKEND.lock().unwrap();
     if let Some(b) = *guard {
         return Ok(b);
@@ -1537,7 +1478,7 @@ impl ModelAdapter for LlamaAdapter {
             reply.finish = Some(Finish::Reason(FinishReason::Length));
         } else {
             // The prefill left the logits for the first token.
-            // Note: `LlamaSampler::sample` already calls `llama_sampler_accept`
+            // Note: `Sampler::sample` already calls `llama_sampler_accept`
             // internally; calling `sampler.accept(token)` again would advance
             // stateful samplers (grammar, penalties) twice.
             let first = reply.sampler.sample(&state.ctx, -1);
@@ -2075,7 +2016,7 @@ struct SlotRequestState {
     prompt_tokens: u32,
     max_tokens: usize,
     stop: Vec<String>,
-    sampler: LlamaSampler,
+    sampler: Sampler,
     decoder: encoding_rs::Decoder,
     text: ReplyText,
     completion_tokens: u32,
@@ -2627,7 +2568,7 @@ struct Reply<'a> {
     context_size: usize,
     max_tokens: usize,
     stops: &'a [String],
-    sampler: LlamaSampler,
+    sampler: Sampler,
     spec: Option<Speculator>,
     decoder: encoding_rs::Decoder,
     text: ReplyText,
