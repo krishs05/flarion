@@ -1,5 +1,5 @@
 use clap::{Args, CommandFactory};
-use clap_complete::{generate, Shell};
+use clap_complete::{Shell, generate};
 
 #[derive(Args, Debug)]
 pub struct CompletionsArgs {

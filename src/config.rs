@@ -295,10 +295,8 @@ impl ServerConfig {
             VramBudgetSetting::Auto => {
                 let info = crate::engine::vram_detect::detect_device_zero()
                     .map_err(|source| ConfigError::VramAutoDetectFailed { source })?;
-                let resolved = Self::resolve_vram_budget_mb_from_info(
-                    &info,
-                    self.vram_budget_headroom_mb,
-                )?;
+                let resolved =
+                    Self::resolve_vram_budget_mb_from_info(&info, self.vram_budget_headroom_mb)?;
                 tracing::info!(
                     budget_mb = resolved,
                     source = "auto",
@@ -350,10 +348,8 @@ impl ServerConfig {
                     .map_err(|source| ConfigError::VramAutoDetectFailed { source })?;
                 let mut out = Vec::with_capacity(infos.len());
                 for info in &infos {
-                    let b = Self::resolve_vram_budget_mb_from_info(
-                        info,
-                        self.vram_budget_headroom_mb,
-                    )?;
+                    let b =
+                        Self::resolve_vram_budget_mb_from_info(info, self.vram_budget_headroom_mb)?;
                     tracing::info!(
                         budget_mb = b,
                         source = "auto",
@@ -724,12 +720,19 @@ fn validate_upstream_url(
 }
 
 fn reject_hf_fields_on_non_hf(m: &ModelConfig) -> Result<(), ConfigError> {
-    let bad_field = if m.repo.is_some() { Some("repo") }
-        else if m.revision.is_some() { Some("revision") }
-        else if m.dtype.is_some() { Some("dtype") }
-        else if m.hf_token_env.is_some() { Some("hf_token_env") }
-        else if !m.adapters.is_empty() { Some("adapters") }
-        else { None };
+    let bad_field = if m.repo.is_some() {
+        Some("repo")
+    } else if m.revision.is_some() {
+        Some("revision")
+    } else if m.dtype.is_some() {
+        Some("dtype")
+    } else if m.hf_token_env.is_some() {
+        Some("hf_token_env")
+    } else if !m.adapters.is_empty() {
+        Some("adapters")
+    } else {
+        None
+    };
     if let Some(field) = bad_field {
         return Err(ConfigError::HfFieldOnNonHfBackend {
             id: m.id.clone(),
@@ -887,9 +890,7 @@ impl FlarionConfig {
                             });
                         }
                         (None, None) => {
-                            return Err(ConfigError::HfBackendNeedsPathOrRepo {
-                                id: m.id.clone(),
-                            });
+                            return Err(ConfigError::HfBackendNeedsPathOrRepo { id: m.id.clone() });
                         }
                         _ => {}
                     }
@@ -1073,25 +1074,25 @@ impl FlarionConfig {
                 .path
                 .as_ref()
                 .expect("local backend path must be set — earlier validation ensures this");
-            let est = crate::engine::scheduling::estimate_model_vram_mb(path, m)
-                .map_err(|e| match e {
-                    crate::engine::scheduling::EstimateError::StatFailed { path, source } => {
-                        ConfigError::VramEstimateFailed {
-                            id: m.id.clone(),
-                            path,
-                            source,
+            let est =
+                crate::engine::scheduling::estimate_model_vram_mb(path, m).map_err(
+                    |e| match e {
+                        crate::engine::scheduling::EstimateError::StatFailed { path, source } => {
+                            ConfigError::VramEstimateFailed {
+                                id: m.id.clone(),
+                                path,
+                                source,
+                            }
                         }
-                    }
-                })?;
+                    },
+                )?;
             // Resolve placement. Models with gpus=[] are auto-placed — they
             // don't yet know their device at validation time, so we skip
             // them in per-device eager checks (runtime best-fit handles it).
             let placement = crate::engine::scheduling::ResolvedPlacement::from_gpus(&m.gpus);
             if let crate::engine::scheduling::ResolvedPlacement::Resolved(p) = placement {
                 for (gpu_id, cost) in p.per_device_cost(est) {
-                    let entry = eager_totals
-                        .entry(gpu_id)
-                        .or_insert((0, Vec::new()));
+                    let entry = eager_totals.entry(gpu_id).or_insert((0, Vec::new()));
                     entry.0 = entry.0.saturating_add(cost);
                     entry.1.push((m.id.clone(), cost));
                 }
@@ -1124,22 +1125,22 @@ impl FlarionConfig {
                 .path
                 .as_ref()
                 .expect("local backend path must be set — earlier validation ensures this");
-            let est = crate::engine::scheduling::estimate_model_vram_mb(path, m)
-                .map_err(|e| match e {
-                    crate::engine::scheduling::EstimateError::StatFailed { path, source } => {
-                        ConfigError::VramEstimateFailed {
-                            id: m.id.clone(),
-                            path,
-                            source,
+            let est =
+                crate::engine::scheduling::estimate_model_vram_mb(path, m).map_err(
+                    |e| match e {
+                        crate::engine::scheduling::EstimateError::StatFailed { path, source } => {
+                            ConfigError::VramEstimateFailed {
+                                id: m.id.clone(),
+                                path,
+                                source,
+                            }
                         }
-                    }
-                })?;
+                    },
+                )?;
             let placement = crate::engine::scheduling::ResolvedPlacement::from_gpus(&m.gpus);
             if let crate::engine::scheduling::ResolvedPlacement::Resolved(p) = placement {
                 for (gpu_id, cost) in p.per_device_cost(est) {
-                    let entry = pinned_totals
-                        .entry(gpu_id)
-                        .or_insert((0, Vec::new()));
+                    let entry = pinned_totals.entry(gpu_id).or_insert((0, Vec::new()));
                     entry.0 = entry.0.saturating_add(cost);
                     entry.1.push((m.id.clone(), cost));
                 }
@@ -1366,9 +1367,7 @@ pub enum ConfigError {
         offenders: Vec<(String, u64)>,
     },
 
-    #[error(
-        "model '{model_id}' has duplicate gpu {gpu_id} in placement"
-    )]
+    #[error("model '{model_id}' has duplicate gpu {gpu_id} in placement")]
     GpuIdDuplicated { model_id: String, gpu_id: u32 },
 
     #[error(
@@ -1380,13 +1379,17 @@ pub enum ConfigError {
         backend: BackendType,
     },
 
-    #[error("auto VRAM detection failed: {source}; set vram_budget_mb to an explicit integer MB or 0 to disable")]
+    #[error(
+        "auto VRAM detection failed: {source}; set vram_budget_mb to an explicit integer MB or 0 to disable"
+    )]
     VramAutoDetectFailed {
         #[source]
         source: crate::engine::vram_detect::VramDetectError,
     },
 
-    #[error("detected VRAM ({total_mb}MB) is <= headroom ({headroom_mb}MB); reduce vram_budget_headroom_mb")]
+    #[error(
+        "detected VRAM ({total_mb}MB) is <= headroom ({headroom_mb}MB); reduce vram_budget_headroom_mb"
+    )]
     VramAutoDetectInsufficient { total_mb: u64, headroom_mb: u64 },
 
     #[error(
@@ -3254,7 +3257,12 @@ vram_mb = 6000
 
         let err = cfg.validate().unwrap_err();
         match err {
-            ConfigError::PinnedExceedsBudget { gpu_id, total_mb, budget_mb, offenders } => {
+            ConfigError::PinnedExceedsBudget {
+                gpu_id,
+                total_mb,
+                budget_mb,
+                offenders,
+            } => {
                 assert_eq!(gpu_id, 0);
                 assert!(total_mb > budget_mb, "total={total_mb} budget={budget_mb}");
                 assert_eq!(budget_mb, 500);
@@ -3329,7 +3337,10 @@ vram_mb = 6000
 
     #[test]
     fn test_resolve_fixed_passes_through() {
-        let server = ServerConfig { vram_budget_mb: VramBudgetSetting::Fixed(22000), ..ServerConfig::default() };
+        let server = ServerConfig {
+            vram_budget_mb: VramBudgetSetting::Fixed(22000),
+            ..ServerConfig::default()
+        };
         assert_eq!(server.resolve_vram_budget_mb().unwrap(), 22000);
     }
 
@@ -3342,10 +3353,20 @@ vram_mb = 6000
     #[test]
     fn test_resolve_headroom_exceeds_total_returns_insufficient() {
         use crate::engine::vram_detect::VramInfo;
-        let info = VramInfo { device_index: 0, total_mb: 1000, free_mb: 500 };
+        let info = VramInfo {
+            device_index: 0,
+            total_mb: 1000,
+            free_mb: 500,
+        };
         let err = ServerConfig::resolve_vram_budget_mb_from_info(&info, 2000).unwrap_err();
         assert!(
-            matches!(err, ConfigError::VramAutoDetectInsufficient { total_mb: 1000, headroom_mb: 2000 }),
+            matches!(
+                err,
+                ConfigError::VramAutoDetectInsufficient {
+                    total_mb: 1000,
+                    headroom_mb: 2000
+                }
+            ),
             "got {err:?}"
         );
     }
@@ -3353,7 +3374,11 @@ vram_mb = 6000
     #[test]
     fn test_resolve_subtracts_headroom_from_total() {
         use crate::engine::vram_detect::VramInfo;
-        let info = VramInfo { device_index: 0, total_mb: 24000, free_mb: 20000 };
+        let info = VramInfo {
+            device_index: 0,
+            total_mb: 24000,
+            free_mb: 20000,
+        };
         let got = ServerConfig::resolve_vram_budget_mb_from_info(&info, 2000).unwrap();
         assert_eq!(got, 22000);
     }
@@ -3594,7 +3619,10 @@ vram_mb = 6000
         assert!(
             matches!(
                 err,
-                ConfigError::VramOverrideUnknownGpu { gpu_id: 3, device_count: 2 }
+                ConfigError::VramOverrideUnknownGpu {
+                    gpu_id: 3,
+                    device_count: 2
+                }
             ),
             "got {err:?}"
         );
@@ -3762,7 +3790,10 @@ vram_mb = 6000
         let err = cfg.validate().unwrap_err();
         match err {
             ConfigError::PinnedExceedsBudget {
-                gpu_id, total_mb, budget_mb, ..
+                gpu_id,
+                total_mb,
+                budget_mb,
+                ..
             } => {
                 assert_eq!(gpu_id, 0);
                 assert_eq!(total_mb, 11000);
@@ -3776,7 +3807,9 @@ vram_mb = 6000
     fn test_backend_type_parses_hf() {
         let toml = r#"backend = "hf""#;
         #[derive(serde::Deserialize)]
-        struct Wrap { backend: BackendType }
+        struct Wrap {
+            backend: BackendType,
+        }
         let parsed: Wrap = toml::from_str(toml).unwrap();
         assert_eq!(parsed.backend, BackendType::Hf);
     }
@@ -3784,7 +3817,9 @@ vram_mb = 6000
     #[test]
     fn test_dtype_parses_each_variant() {
         #[derive(serde::Deserialize)]
-        struct Wrap { dtype: Dtype }
+        struct Wrap {
+            dtype: Dtype,
+        }
         for (literal, expected) in [
             (r#"dtype = "bf16""#, Dtype::Bf16),
             (r#"dtype = "fp16""#, Dtype::Fp16),
@@ -3815,7 +3850,10 @@ vram_mb = 6000
 path = "/adapters/my-lora"
 "#;
         let a: AdapterConfig = toml::from_str(toml).unwrap();
-        assert_eq!(a.path.as_deref(), Some(std::path::Path::new("/adapters/my-lora")));
+        assert_eq!(
+            a.path.as_deref(),
+            Some(std::path::Path::new("/adapters/my-lora"))
+        );
         assert_eq!(a.repo, None);
         assert_eq!(a.revision, None);
         assert_eq!(a.scale, 1.0);
@@ -3860,7 +3898,10 @@ scale = 0.3
         assert_eq!(m.dtype, Some(Dtype::Bf16));
         assert_eq!(m.hf_token_env.as_deref(), Some("HF_TOKEN"));
         assert_eq!(m.adapters.len(), 2);
-        assert_eq!(m.adapters[0].path.as_deref(), Some(std::path::Path::new("/adapters/a")));
+        assert_eq!(
+            m.adapters[0].path.as_deref(),
+            Some(std::path::Path::new("/adapters/a"))
+        );
         assert_eq!(m.adapters[1].repo.as_deref(), Some("org/b"));
         assert_eq!(m.adapters[1].scale, 0.3);
     }
@@ -4242,7 +4283,10 @@ rope_scaling_type = "none"
 
         assert_eq!(cfg.models[1].kv_cache_type_k, Some(KvCacheQuant::Q5K));
         assert_eq!(cfg.models[1].flash_attn, Some(FlashAttnMode::Auto));
-        assert_eq!(cfg.models[1].rope_scaling_type, Some(RopeScalingMode::Linear));
+        assert_eq!(
+            cfg.models[1].rope_scaling_type,
+            Some(RopeScalingMode::Linear)
+        );
 
         assert_eq!(cfg.models[2].flash_attn, Some(FlashAttnMode::Disabled));
         assert_eq!(cfg.models[2].rope_scaling_type, Some(RopeScalingMode::None));
@@ -4330,7 +4374,10 @@ rope_scaling_type = "none"
                 ..FlarionConfig::default()
             };
             assert!(
-                matches!(cfg.validate().unwrap_err(), ConfigError::InvalidRopeFreqBase { .. }),
+                matches!(
+                    cfg.validate().unwrap_err(),
+                    ConfigError::InvalidRopeFreqBase { .. }
+                ),
                 "expected InvalidRopeFreqBase for {bad_base}"
             );
         }
@@ -4343,7 +4390,10 @@ rope_scaling_type = "none"
                 ..FlarionConfig::default()
             };
             assert!(
-                matches!(cfg.validate().unwrap_err(), ConfigError::InvalidRopeFreqScale { .. }),
+                matches!(
+                    cfg.validate().unwrap_err(),
+                    ConfigError::InvalidRopeFreqScale { .. }
+                ),
                 "expected InvalidRopeFreqScale for {bad_scale}"
             );
         }

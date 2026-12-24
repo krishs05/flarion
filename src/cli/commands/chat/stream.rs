@@ -11,15 +11,21 @@ pub async fn run_streaming_oneshot(
     let mut stream = match client.chat_stream(req).await {
         Ok(s) => s,
         Err(crate::cli::error::ClientError::Unreachable { url, .. }) => {
-            eprintln!("flarion: can't reach {url}"); std::process::exit(3);
+            eprintln!("flarion: can't reach {url}");
+            std::process::exit(3);
         }
         Err(crate::cli::error::ClientError::Unauthorized) => {
-            eprintln!("flarion: unauthorized"); std::process::exit(2);
+            eprintln!("flarion: unauthorized");
+            std::process::exit(2);
         }
         Err(crate::cli::error::ClientError::NotFound { .. }) => {
-            eprintln!("flarion: model not found"); std::process::exit(4);
+            eprintln!("flarion: model not found");
+            std::process::exit(4);
         }
-        Err(e) => { eprintln!("flarion: {e}"); std::process::exit(1); }
+        Err(e) => {
+            eprintln!("flarion: {e}");
+            std::process::exit(1);
+        }
     };
 
     let mut stdout = std::io::stdout();

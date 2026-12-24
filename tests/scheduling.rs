@@ -5,8 +5,8 @@
 //! real GGUF and is covered in the manual verification plan.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64};
 
 use flarion::config::{BackendType, FlarionConfig, ModelConfig, VramBudgetSetting};
 use flarion::engine::scheduling::{ReservationRequest, ResidentSet};
@@ -152,10 +152,7 @@ fn overbudget_eager_config_fails_validation() {
     cfg.models = vec![a, b, c];
     // Each estimate ~240MB, total ~720MB > 500MB budget on gpu 0.
     let err = cfg.validate().unwrap_err();
-    assert!(
-        format!("{err}").contains("exceeds budget="),
-        "got: {err}"
-    );
+    assert!(format!("{err}").contains("exceeds budget="), "got: {err}");
 }
 
 #[test]
@@ -261,10 +258,7 @@ fn overbudget_pinned_config_fails_validation() {
     let mut cfg = FlarionConfig::default();
     cfg.server.host = "127.0.0.1".into();
     cfg.server.vram_budget_mb = VramBudgetSetting::Fixed(500);
-    cfg.models = vec![
-        lazy_pinned("a", p("a.gguf")),
-        lazy_pinned("b", p("b.gguf")),
-    ];
+    cfg.models = vec![lazy_pinned("a", p("a.gguf")), lazy_pinned("b", p("b.gguf"))];
     let err = cfg.validate().unwrap_err();
     assert!(
         format!("{err}").contains("pinned local models on gpu"),
@@ -296,8 +290,8 @@ async fn evictor_trait_dispatches_to_backend_unload() {
 #[test]
 fn integration_scheduler_best_fit_prefers_emptier_device() {
     use flarion::engine::scheduling::{ReservationRequest, Scheduler};
-    use std::sync::atomic::{AtomicU32, AtomicU64};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicU64};
 
     let sched = Scheduler::new(vec![10_000, 10_000]);
     // Fill gpu 0 to 9000 MB. gpu 1 stays empty.
@@ -320,8 +314,8 @@ fn integration_scheduler_split_reservation_rolls_back_on_failure() {
     use flarion::engine::scheduling::{
         ReservationContext, ReservationRequest, Scheduler, SchedulerError,
     };
-    use std::sync::atomic::{AtomicU32, AtomicU64};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicU64};
 
     let sched = Scheduler::new(vec![10_000, 1_000]);
     sched

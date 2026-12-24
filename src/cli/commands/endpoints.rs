@@ -41,8 +41,7 @@ fn resolve_path(opt: Option<PathBuf>) -> anyhow::Result<PathBuf> {
     if let Some(p) = opt {
         return Ok(p);
     }
-    endpoint_file::default_path()
-        .ok_or_else(|| anyhow::anyhow!("no client config path available"))
+    endpoint_file::default_path().ok_or_else(|| anyhow::anyhow!("no client config path available"))
 }
 
 pub async fn run(args: EndpointsArgs) -> anyhow::Result<()> {
@@ -53,7 +52,13 @@ pub async fn run(args: EndpointsArgs) -> anyhow::Result<()> {
             list(&file, &path);
             Ok(())
         }
-        EndpointsCmd::Add { name, url, api_key, api_key_env, api_key_cmd } => {
+        EndpointsCmd::Add {
+            name,
+            url,
+            api_key,
+            api_key_env,
+            api_key_cmd,
+        } => {
             let key = match (api_key, api_key_env) {
                 (Some(k), _) => Some(k),
                 (_, Some(var)) => Some(format!("${{{var}}}")),
@@ -61,7 +66,11 @@ pub async fn run(args: EndpointsArgs) -> anyhow::Result<()> {
             };
             file.endpoints.insert(
                 name.clone(),
-                EndpointEntry { url, api_key: key, api_key_cmd },
+                EndpointEntry {
+                    url,
+                    api_key: key,
+                    api_key_cmd,
+                },
             );
             if file.default.is_none() {
                 file.default = Some(name);
@@ -95,19 +104,25 @@ pub async fn run(args: EndpointsArgs) -> anyhow::Result<()> {
 fn list(file: &EndpointFile, path: &std::path::Path) {
     println!("endpoints (from {})", path.display());
     if file.endpoints.is_empty() {
-        println!("  (none — run 'flarion login <name>' or 'flarion endpoints add <name> --url <url>')");
+        println!(
+            "  (none — run 'flarion login <name>' or 'flarion endpoints add <name> --url <url>')"
+        );
         return;
     }
     for (name, entry) in &file.endpoints {
-        let marker = if file.default.as_deref() == Some(name.as_str()) { "*" } else { " " };
+        let marker = if file.default.as_deref() == Some(name.as_str()) {
+            "*"
+        } else {
+            " "
+        };
         println!("  {marker} {:<12}  {}", name, entry.url);
     }
 }
 
 async fn test_endpoint(file: &EndpointFile, name: Option<&str>) -> anyhow::Result<()> {
-    let name = name.or(file.default.as_deref()).ok_or_else(|| {
-        anyhow::anyhow!("no endpoint specified and no default set")
-    })?;
+    let name = name
+        .or(file.default.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("no endpoint specified and no default set"))?;
     let entry = file
         .endpoints
         .get(name)
@@ -117,7 +132,11 @@ async fn test_endpoint(file: &EndpointFile, name: Option<&str>) -> anyhow::Resul
     let start = std::time::Instant::now();
     match client.version().await {
         Ok(v) => {
-            println!("{name}  OK  v{} ({} ms)", v.version, start.elapsed().as_millis());
+            println!(
+                "{name}  OK  v{} ({} ms)",
+                v.version,
+                start.elapsed().as_millis()
+            );
             Ok(())
         }
         Err(e) => {

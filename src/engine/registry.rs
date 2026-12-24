@@ -84,9 +84,9 @@ impl Default for BackendRegistry {
 #[async_trait::async_trait]
 impl crate::engine::backend::Evictor for BackendRegistry {
     async fn unload(&self, model_id: &str) -> Result<(), crate::error::EngineError> {
-        let backend = self.get(model_id).ok_or_else(|| {
-            crate::error::EngineError::ModelNotFound(model_id.to_string())
-        })?;
+        let backend = self
+            .get(model_id)
+            .ok_or_else(|| crate::error::EngineError::ModelNotFound(model_id.to_string()))?;
         backend.unload().await
     }
 
@@ -95,9 +95,9 @@ impl crate::engine::backend::Evictor for BackendRegistry {
     }
 
     async fn suspend(&self, model_id: &str) -> Result<(), crate::error::EngineError> {
-        let backend = self.get(model_id).ok_or_else(|| {
-            crate::error::EngineError::ModelNotFound(model_id.to_string())
-        })?;
+        let backend = self
+            .get(model_id)
+            .ok_or_else(|| crate::error::EngineError::ModelNotFound(model_id.to_string()))?;
         backend.suspend().await
     }
 }

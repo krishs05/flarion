@@ -112,7 +112,12 @@ mod tests {
     #[test]
     fn refuses_long_reference_chains() {
         let defs: serde_json::Map<_, _> = (0..5000)
-            .map(|i| (format!("d{i}"), json!({"$ref": format!("#/$defs/d{}", i + 1)})))
+            .map(|i| {
+                (
+                    format!("d{i}"),
+                    json!({"$ref": format!("#/$defs/d{}", i + 1)}),
+                )
+            })
             .collect();
         assert!(check(&json!({"$ref": "#/$defs/d0", "$defs": defs})).is_err());
     }

@@ -407,10 +407,7 @@ mod tests {
         let (cmd_tx, poisoned, handle) = spawn_worker(adapter);
 
         let (ack_tx, ack_rx) = oneshot::channel();
-        cmd_tx
-            .send(load_cmd(ack_tx))
-            .await
-            .unwrap();
+        cmd_tx.send(load_cmd(ack_tx)).await.unwrap();
         let result = ack_rx.await.unwrap();
         assert!(result.is_ok());
         assert!(!poisoned.load(Ordering::SeqCst));
@@ -430,10 +427,7 @@ mod tests {
         let (cmd_tx, poisoned, handle) = spawn_worker(adapter);
 
         let (ack_tx, ack_rx) = oneshot::channel();
-        cmd_tx
-            .send(load_cmd(ack_tx))
-            .await
-            .unwrap();
+        cmd_tx.send(load_cmd(ack_tx)).await.unwrap();
         let result = ack_rx.await.unwrap();
         assert!(matches!(
             result,
@@ -455,10 +449,7 @@ mod tests {
         let (cmd_tx, _poisoned, handle) = spawn_worker(adapter);
 
         let (load_tx, load_rx) = oneshot::channel();
-        cmd_tx
-            .send(load_cmd(load_tx))
-            .await
-            .unwrap();
+        cmd_tx.send(load_cmd(load_tx)).await.unwrap();
         load_rx.await.unwrap().unwrap();
 
         let (chat_tx, chat_rx) = oneshot::channel();
@@ -484,7 +475,8 @@ mod tests {
         cmd_tx
             .send(WorkerCommand::Chat {
                 request,
-                ack: chat_tx, guard: None
+                ack: chat_tx,
+                guard: None,
             })
             .await
             .unwrap();
@@ -513,10 +505,7 @@ mod tests {
         let (cmd_tx, _poisoned, handle) = spawn_worker(adapter);
 
         let (load_tx, load_rx) = oneshot::channel();
-        cmd_tx
-            .send(load_cmd(load_tx))
-            .await
-            .unwrap();
+        cmd_tx.send(load_cmd(load_tx)).await.unwrap();
         load_rx.await.unwrap().unwrap();
 
         let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel(16);
@@ -544,7 +533,8 @@ mod tests {
             .send(WorkerCommand::ChatStream {
                 request,
                 chunks: chunk_tx,
-                done: done_tx, guard: None
+                done: done_tx,
+                guard: None,
             })
             .await
             .unwrap();
@@ -587,10 +577,7 @@ mod tests {
         let (cmd_tx, _poisoned, handle) = spawn_worker(adapter);
 
         let (load_tx, load_rx) = oneshot::channel();
-        cmd_tx
-            .send(load_cmd(load_tx))
-            .await
-            .unwrap();
+        cmd_tx.send(load_cmd(load_tx)).await.unwrap();
         load_rx.await.unwrap().unwrap();
 
         // Tiny channel so subsequent sends hit Closed quickly after drop.
@@ -619,7 +606,8 @@ mod tests {
             .send(WorkerCommand::ChatStream {
                 request,
                 chunks: chunk_tx,
-                done: done_tx, guard: None
+                done: done_tx,
+                guard: None,
             })
             .await
             .unwrap();
@@ -661,10 +649,7 @@ mod tests {
         let (cmd_tx, _poisoned, handle) = spawn_worker(adapter);
 
         let (load_tx, load_rx) = oneshot::channel();
-        cmd_tx
-            .send(load_cmd(load_tx))
-            .await
-            .unwrap();
+        cmd_tx.send(load_cmd(load_tx)).await.unwrap();
         load_rx.await.unwrap().unwrap();
 
         let mk_req = |tag: &str| crate::api::types::ChatCompletionRequest {
@@ -693,21 +678,24 @@ mod tests {
         cmd_tx
             .send(WorkerCommand::Chat {
                 request: mk_req("a"),
-                ack: tx1, guard: None
+                ack: tx1,
+                guard: None,
             })
             .await
             .unwrap();
         cmd_tx
             .send(WorkerCommand::Chat {
                 request: mk_req("b"),
-                ack: tx2, guard: None
+                ack: tx2,
+                guard: None,
             })
             .await
             .unwrap();
         cmd_tx
             .send(WorkerCommand::Chat {
                 request: mk_req("c"),
-                ack: tx3, guard: None
+                ack: tx3,
+                guard: None,
             })
             .await
             .unwrap();
@@ -732,10 +720,7 @@ mod tests {
         let (cmd_tx, poisoned, handle) = spawn_worker(adapter);
 
         let (load_tx, load_rx) = oneshot::channel();
-        cmd_tx
-            .send(load_cmd(load_tx))
-            .await
-            .unwrap();
+        cmd_tx.send(load_cmd(load_tx)).await.unwrap();
         load_rx.await.unwrap().unwrap();
 
         assert!(!poisoned.load(Ordering::SeqCst));
@@ -763,7 +748,8 @@ mod tests {
         cmd_tx
             .send(WorkerCommand::Chat {
                 request,
-                ack: chat_tx, guard: None
+                ack: chat_tx,
+                guard: None,
             })
             .await
             .unwrap();
@@ -778,10 +764,8 @@ mod tests {
 
     #[tokio::test]
     async fn worker_chat_skips_generation_when_ack_dropped() {
-        let adapter = ScriptedAdapter::new(vec![
-            ScriptStep::Token("unused".into()),
-            ScriptStep::Eog,
-        ]);
+        let adapter =
+            ScriptedAdapter::new(vec![ScriptStep::Token("unused".into()), ScriptStep::Eog]);
         let sampled_counter = adapter.sampled.clone();
         let (cmd_tx, _poisoned, handle) = spawn_worker(adapter);
 
@@ -813,7 +797,8 @@ mod tests {
         cmd_tx
             .send(WorkerCommand::Chat {
                 request,
-                ack: chat_tx, guard: None
+                ack: chat_tx,
+                guard: None,
             })
             .await
             .unwrap();
@@ -831,10 +816,8 @@ mod tests {
 
     #[tokio::test]
     async fn worker_chat_stream_skips_generation_when_chunks_closed() {
-        let adapter = ScriptedAdapter::new(vec![
-            ScriptStep::Token("unused".into()),
-            ScriptStep::Eog,
-        ]);
+        let adapter =
+            ScriptedAdapter::new(vec![ScriptStep::Token("unused".into()), ScriptStep::Eog]);
         let sampled_counter = adapter.sampled.clone();
         let (cmd_tx, _poisoned, handle) = spawn_worker(adapter);
 
@@ -868,7 +851,8 @@ mod tests {
             .send(WorkerCommand::ChatStream {
                 request,
                 chunks: chunk_tx,
-                done: done_tx, guard: None
+                done: done_tx,
+                guard: None,
             })
             .await
             .unwrap();
@@ -929,7 +913,8 @@ mod tests {
         cmd_tx
             .send(WorkerCommand::Chat {
                 request,
-                ack: chat_tx, guard: None
+                ack: chat_tx,
+                guard: None,
             })
             .await
             .unwrap();

@@ -29,21 +29,23 @@ pub fn resolve(args: &ResolveArgs, file: Option<&EndpointFile>) -> Result<Endpoi
     }
     // 3. Named endpoint from file
     if let (Some(name), Some(f)) = (&args.endpoint_name, file)
-        && let Some(entry) = f.endpoints.get(name) {
-            return entry.resolve(name).map_err(|e| ClientError::Server {
-                status: 0,
-                body: e.to_string(),
-            });
-        }
+        && let Some(entry) = f.endpoints.get(name)
+    {
+        return entry.resolve(name).map_err(|e| ClientError::Server {
+            status: 0,
+            body: e.to_string(),
+        });
+    }
     // 4. Default endpoint from file
     if let Some(f) = file
         && let Some(name) = &f.default
-        && let Some(entry) = f.endpoints.get(name) {
-            return entry.resolve(name).map_err(|e| ClientError::Server {
-                status: 0,
-                body: e.to_string(),
-            });
-        }
+        && let Some(entry) = f.endpoints.get(name)
+    {
+        return entry.resolve(name).map_err(|e| ClientError::Server {
+            status: 0,
+            body: e.to_string(),
+        });
+    }
     // 5. Local flarion.toml
     if let Ok(cfg) = crate::config::FlarionConfig::load(std::path::Path::new("flarion.toml")) {
         return Ok(Endpoint {
@@ -71,20 +73,28 @@ pub trait EndpointArgs {
 
 /// Load the client config (if any) and resolve the endpoint per the existing
 /// precedence (flags > env > named > default > local flarion.toml > loopback).
-pub fn resolve_from_args(args: &impl EndpointArgs) -> Result<crate::cli::endpoint::Endpoint, anyhow::Error> {
+pub fn resolve_from_args(
+    args: &impl EndpointArgs,
+) -> Result<crate::cli::endpoint::Endpoint, anyhow::Error> {
     use crate::cli::endpoint_file;
 
     let file = if let Some(p) = args.client_config() {
         Some(endpoint_file::load(p)?)
     } else if let Some(p) = endpoint_file::default_path() {
         endpoint_file::load(&p).ok()
-    } else { None };
+    } else {
+        None
+    };
 
-    resolve(&ResolveArgs {
-        url_flag: args.url().map(String::from),
-        api_key_flag: args.api_key().map(String::from),
-        endpoint_name: args.endpoint().map(String::from),
-    }, file.as_ref()).map_err(|e| anyhow::anyhow!("{e}"))
+    resolve(
+        &ResolveArgs {
+            url_flag: args.url().map(String::from),
+            api_key_flag: args.api_key().map(String::from),
+            endpoint_name: args.endpoint().map(String::from),
+        },
+        file.as_ref(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 #[cfg(test)]

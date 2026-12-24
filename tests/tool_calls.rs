@@ -112,19 +112,36 @@ async fn request_forms_are_checked() {
     }
     let message = |m: Value| json!({"messages": [m]});
     for (bad, needle) in [
-        (json!({"tool_choice": "required", "tools": []}), "at least one tool"),
-        (json!({"tool_choice": named("nope")}), "no tool is named 'nope'"),
+        (
+            json!({"tool_choice": "required", "tools": []}),
+            "at least one tool",
+        ),
+        (
+            json!({"tool_choice": named("nope")}),
+            "no tool is named 'nope'",
+        ),
         (json!({"tool_choice": "maybe"}), "unknown mode 'maybe'"),
         (json!({"tool_choice": 3}), "expected 'none', 'auto'"),
-        (json!({"tools": [{"type": "web_search"}]}), "'web_search' is not supported"),
-        (json!({"tools": [{"type": "function"}]}), "missing field `function`"),
+        (
+            json!({"tools": [{"type": "web_search"}]}),
+            "'web_search' is not supported",
+        ),
+        (
+            json!({"tools": [{"type": "function"}]}),
+            "missing field `function`",
+        ),
         (
             json!({"tools": [{"type": "function", "function": {"name": "f", "parameters": []}}]}),
             "function.parameters",
         ),
-        (message(json!({"role": "tool", "content": "x"})), "tool_call_id"),
         (
-            message(json!({"role": "user", "content": "x", "tool_calls": history()[1]["tool_calls"]})),
+            message(json!({"role": "tool", "content": "x"})),
+            "tool_call_id",
+        ),
+        (
+            message(
+                json!({"role": "user", "content": "x", "tool_calls": history()[1]["tool_calls"]}),
+            ),
             "not allowed for role 'user'",
         ),
     ] {
@@ -167,7 +184,12 @@ fn local(template: &str) -> (Arc<dyn InferenceBackend>, tempfile::TempDir) {
 async fn local_models_must_support_what_is_asked() {
     let (plain, _dir) = local("{% for m in messages %}{{ m.content }}{% endfor %}");
     for stream in [false, true] {
-        refused(plain.clone(), json!({"stream": stream}), "does not support tools").await;
+        refused(
+            plain.clone(),
+            json!({"stream": stream}),
+            "does not support tools",
+        )
+        .await;
     }
     let no_tools = json!({"messages": history(), "tools": null});
     refused(plain.clone(), no_tools, "tool calls and results").await;
@@ -235,8 +257,7 @@ async fn openai_upstreams_get_the_fields_as_they_are() {
         "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls"}],
         "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
     });
-    let (backend, server) =
-        cloud("openai", ResponseTemplate::new(200).set_body_json(reply)).await;
+    let (backend, server) = cloud("openai", ResponseTemplate::new(200).set_body_json(reply)).await;
     let choice = json!({"type": "function", "function": {"name": "weather"}});
     let extra = json!({"messages": history(), "tool_choice": choice, "parallel_tool_calls": false});
     let (_, body) = send(backend.clone(), extra).await;
@@ -293,12 +314,9 @@ fn anthropic_reply(content: Value, stop: &str) -> ResponseTemplate {
 
 #[tokio::test]
 async fn anthropic_requests_and_replies_are_translated() {
-    let use_block = |id: &str, city: &str| {
-        json!({"type": "tool_use", "id": id, "name": "weather", "input": {"city": city}})
-    };
-    let result = |id: &str, text: &str| {
-        json!({"type": "tool_result", "tool_use_id": id, "content": text})
-    };
+    let use_block = |id: &str, city: &str| json!({"type": "tool_use", "id": id, "name": "weather", "input": {"city": city}});
+    let result =
+        |id: &str, text: &str| json!({"type": "tool_result", "tool_use_id": id, "content": text});
     let reply = json!([{"type": "text", "text": "Let me see."}, use_block("x", "Oslo")]);
     let (backend, server) = cloud("anthropic", anthropic_reply(reply, "tool_use")).await;
 
@@ -335,7 +353,10 @@ async fn anthropic_requests_and_replies_are_translated() {
         (json!({"tool_choice": "none"}), json!({"type": "none"})),
         (json!({"tool_choice": "auto"}), json!({"type": "auto"})),
         (json!({"tool_choice": "required"}), json!({"type": "any"})),
-        (json!({"tool_choice": named}), json!({"type": "tool", "name": "weather"})),
+        (
+            json!({"tool_choice": named}),
+            json!({"type": "tool", "name": "weather"}),
+        ),
         (
             json!({"parallel_tool_calls": false}),
             json!({"type": "auto", "disable_parallel_tool_use": true}),
@@ -352,12 +373,8 @@ async fn anthropic_requests_and_replies_are_translated() {
 
 #[tokio::test]
 async fn anthropic_streams_are_translated() {
-    let start = |index: u32, block: Value| {
-        json!({"type": "content_block_start", "index": index, "content_block": block})
-    };
-    let delta = |index: u32, delta: Value| {
-        json!({"type": "content_block_delta", "index": index, "delta": delta})
-    };
+    let start = |index: u32, block: Value| json!({"type": "content_block_start", "index": index, "content_block": block});
+    let delta = |index: u32, delta: Value| json!({"type": "content_block_delta", "index": index, "delta": delta});
     let input = |part: &str| json!({"type": "input_json_delta", "partial_json": part});
     let stop = |index: u32| json!({"type": "content_block_stop", "index": index});
     let tool = |id: &str| json!({"type": "tool_use", "id": id, "name": "weather", "input": {}});
@@ -410,7 +427,6 @@ async fn anthropic_streams_are_translated() {
     let (backend, _server) = cloud("anthropic", sse(&[begin, end(failed)])).await;
     let (_, body) = send_text(backend, json!({"stream": true})).await;
     assert!(body.contains("event: error") && !body.contains("[DONE]"));
-    let (backend, _server) =
-        cloud("anthropic", anthropic_reply(json!([tool("a")]), failed)).await;
+    let (backend, _server) = cloud("anthropic", anthropic_reply(json!([tool("a")]), failed)).await;
     assert!(send(backend, json!({})).await.0.is_server_error());
 }

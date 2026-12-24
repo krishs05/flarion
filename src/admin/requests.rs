@@ -17,7 +17,9 @@ use crate::admin::types::RequestEvent;
 
 const MAX_TAIL: usize = 1000;
 
-fn default_tail() -> usize { 50 }
+fn default_tail() -> usize {
+    50
+}
 
 #[derive(Debug, Deserialize)]
 pub struct TailQuery {

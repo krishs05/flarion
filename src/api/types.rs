@@ -133,7 +133,9 @@ impl TryFrom<RawChatRequest> for ChatCompletionRequest {
         if let Some(n) = raw.n
             && n != 1
         {
-            return Err(format!("n: only 1 choice per request is supported, got {n}"));
+            return Err(format!(
+                "n: only 1 choice per request is supported, got {n}"
+            ));
         }
         if raw.logprobs == Some(true) || raw.top_logprobs.is_some_and(|n| n > 0) {
             return Err("logprobs: log probabilities are not supported".into());
@@ -284,7 +286,10 @@ pub enum ToolChoice {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(untagged, expecting = "expected 'none', 'auto', 'required' or a named function")]
+#[serde(
+    untagged,
+    expecting = "expected 'none', 'auto', 'required' or a named function"
+)]
 enum RawToolChoice {
     Mode(String),
     Named {
@@ -762,7 +767,10 @@ mod tests {
             "repeat_penalty": 1.1
         }"#;
         let req: ChatCompletionRequest = serde_json::from_str(json).unwrap();
-        assert!(matches!(req.response_format, Some(ResponseFormat::JsonObject)));
+        assert!(matches!(
+            req.response_format,
+            Some(ResponseFormat::JsonObject)
+        ));
         assert_eq!(req.top_k, Some(40));
         assert_eq!(req.min_p, Some(0.05));
         assert_eq!(req.repeat_penalty, Some(1.1));

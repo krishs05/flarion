@@ -234,10 +234,7 @@ impl SuspendGate {
     /// already handed over stays handed over.
     pub(super) fn leave_reply(&self) {
         let mut guard = self.lock();
-        if matches!(
-            *guard,
-            Phase::Suspended | Phase::Resume(_) | Phase::Closed
-        ) {
+        if matches!(*guard, Phase::Suspended | Phase::Resume(_) | Phase::Closed) {
             return;
         }
         *guard = Phase::Idle;

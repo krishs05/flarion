@@ -73,15 +73,44 @@ pub struct Status {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum RequestEvent {
-    Started { id: String, ts: String, route: Option<String>, backend: String },
-    FirstToken { id: String, ts: String, ttft_ms: u64 },
-    Completed {
-        id: String, ts: String, route: Option<String>, matched_rule: Option<String>,
-        backend: String, fallback_count: u32, status: String,
-        ttft_ms: Option<u64>, duration_ms: u64,
-        prompt_tokens: u64, completion_tokens: u64,
+    Started {
+        id: String,
+        ts: String,
+        route: Option<String>,
+        backend: String,
     },
-    Failed { id: String, ts: String, backend: String, reason: String, duration_ms: u64 },
-    Canceled { id: String, ts: String, backend: String, duration_ms: u64 },
-    Gap { missed: u64 },
+    FirstToken {
+        id: String,
+        ts: String,
+        ttft_ms: u64,
+    },
+    Completed {
+        id: String,
+        ts: String,
+        route: Option<String>,
+        matched_rule: Option<String>,
+        backend: String,
+        fallback_count: u32,
+        status: String,
+        ttft_ms: Option<u64>,
+        duration_ms: u64,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+    },
+    Failed {
+        id: String,
+        ts: String,
+        backend: String,
+        reason: String,
+        duration_ms: u64,
+    },
+    Canceled {
+        id: String,
+        ts: String,
+        backend: String,
+        duration_ms: u64,
+    },
+    Gap {
+        missed: u64,
+    },
 }

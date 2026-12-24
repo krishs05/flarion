@@ -4,29 +4,38 @@ use crate::admin::state::AdminState;
 use crate::admin::types::Model;
 
 pub fn model_snapshot(state: &Arc<AdminState>) -> Vec<Model> {
-    state.registry.model_infos().into_iter().map(|info| {
-        let backend = info.provider.to_string();
-        let state_str = if info.loaded {
-            "loaded"
-        } else if state.registry.get(&info.id).is_some_and(|b| b.is_suspended()) {
-            "suspended"
-        } else if backend == "openai" || backend == "groq" || backend == "anthropic" {
-            "remote"
-        } else {
-            "unloaded"
-        };
-        Model {
-            id: info.id.clone(),
-            backend,
-            state: state_str.into(),
-            pinned: false,
-            lazy: false,
-            vram_mb: None,
-            gpus: Vec::new(),
-            in_flight: state.tracker.in_flight(&info.id),
-            last_used_s: None,
-        }
-    }).collect()
+    state
+        .registry
+        .model_infos()
+        .into_iter()
+        .map(|info| {
+            let backend = info.provider.to_string();
+            let state_str = if info.loaded {
+                "loaded"
+            } else if state
+                .registry
+                .get(&info.id)
+                .is_some_and(|b| b.is_suspended())
+            {
+                "suspended"
+            } else if backend == "openai" || backend == "groq" || backend == "anthropic" {
+                "remote"
+            } else {
+                "unloaded"
+            };
+            Model {
+                id: info.id.clone(),
+                backend,
+                state: state_str.into(),
+                pinned: false,
+                lazy: false,
+                vram_mb: None,
+                gpus: Vec::new(),
+                in_flight: state.tracker.in_flight(&info.id),
+                last_used_s: None,
+            }
+        })
+        .collect()
 }
 
 use axum::Json;

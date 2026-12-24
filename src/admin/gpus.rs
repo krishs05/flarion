@@ -17,18 +17,20 @@ pub fn gpu_snapshot(_state: &Arc<AdminState>) -> Vec<Gpu> {
         use nvml_wrapper::Nvml;
         if let Ok(nvml) = Nvml::init() {
             let count = nvml.device_count().unwrap_or(0);
-            return (0..count).filter_map(|i| {
-                let dev = nvml.device_by_index(i).ok()?;
-                let mem = dev.memory_info().ok()?;
-                Some(Gpu {
-                    id: i,
-                    name: dev.name().unwrap_or_else(|_| format!("GPU {i}")),
-                    budget_mb: mem.total / 1_048_576,
-                    reserved_mb: (mem.total - mem.free) / 1_048_576,
-                    free_mb: mem.free / 1_048_576,
-                    models: Vec::new(),
+            return (0..count)
+                .filter_map(|i| {
+                    let dev = nvml.device_by_index(i).ok()?;
+                    let mem = dev.memory_info().ok()?;
+                    Some(Gpu {
+                        id: i,
+                        name: dev.name().unwrap_or_else(|_| format!("GPU {i}")),
+                        budget_mb: mem.total / 1_048_576,
+                        reserved_mb: (mem.total - mem.free) / 1_048_576,
+                        free_mb: mem.free / 1_048_576,
+                        models: Vec::new(),
+                    })
                 })
-            }).collect();
+                .collect();
         }
     }
     Vec::new()

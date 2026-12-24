@@ -77,13 +77,10 @@ pub async fn run(args: RoutesArgs) -> anyhow::Result<()> {
             }
         }
         RoutesCmd::Show { id } => {
-            let r = routes
-                .into_iter()
-                .find(|r| r.id == *id)
-                .unwrap_or_else(|| {
-                    eprintln!("flarion: no such route: {id}");
-                    std::process::exit(4);
-                });
+            let r = routes.into_iter().find(|r| r.id == *id).unwrap_or_else(|| {
+                eprintln!("flarion: no such route: {id}");
+                std::process::exit(4);
+            });
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {

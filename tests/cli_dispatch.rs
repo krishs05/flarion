@@ -7,10 +7,21 @@ fn flarion_version_command_prints_version() {
         .args(["version"])
         .output()
         .expect("run flarion version");
-    assert!(out.status.success(), "exit: {:?} stderr: {}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "exit: {:?} stderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains(env!("CARGO_PKG_VERSION")), "expected version in output: {stdout}");
-    assert!(stdout.contains("FLARION") || stdout.contains("flarion"), "expected brand: {stdout}");
+    assert!(
+        stdout.contains(env!("CARGO_PKG_VERSION")),
+        "expected version in output: {stdout}"
+    );
+    assert!(
+        stdout.contains("FLARION") || stdout.contains("flarion"),
+        "expected brand: {stdout}"
+    );
 }
 
 #[test]
@@ -70,9 +81,17 @@ fn flarion_completions_bash_emits_script() {
     let bin = env!("CARGO_BIN_EXE_flarion");
     let out = std::process::Command::new(bin)
         .args(["completions", "bash"])
-        .output().unwrap();
-    assert!(out.status.success(), "exit: {:?} stderr: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "exit: {:?} stderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("_flarion") || stdout.contains("flarion"),
-        "expected bash completion content: {stdout}");
+    assert!(
+        stdout.contains("_flarion") || stdout.contains("flarion"),
+        "expected bash completion content: {stdout}"
+    );
 }

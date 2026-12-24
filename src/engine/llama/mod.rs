@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use tokio::sync::{mpsc, oneshot, Mutex, Notify, OnceCell};
+use tokio::sync::{Mutex, Notify, OnceCell, mpsc, oneshot};
 use tracing::{info, warn};
 
 use crate::api::types::{ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse};
@@ -26,8 +26,8 @@ use crate::error::EngineError;
 
 use inference::LlamaAdapter;
 use protocol::{InFlightGuard, WorkerCommand};
-pub use suspend::{LocalLimits, StateBudget};
 use suspend::{CarrySlot, LoadArgs, SuspendGate};
+pub use suspend::{LocalLimits, StateBudget};
 use template::ToolTemplate;
 
 /// Longest wait for a reply to reach a token boundary and copy its state.
@@ -652,12 +652,15 @@ impl LlamaBackend {
 
         let this = self.clone();
         let leader = notify.clone();
-        let load = tokio::spawn(async move { this.load_as_leader(leader).await.map(|tx| (sentinel, tx)) });
+        let load =
+            tokio::spawn(async move { this.load_as_leader(leader).await.map(|tx| (sentinel, tx)) });
         match load.await {
             Ok(result) => result,
             Err(e) => {
                 self.fail_loading(&notify).await;
-                Err(EngineError::ModelLoadFailed(format!("load task failed: {e}")))
+                Err(EngineError::ModelLoadFailed(format!(
+                    "load task failed: {e}"
+                )))
             }
         }
     }
@@ -675,8 +678,7 @@ impl LlamaBackend {
         }
         let (loaded, done) = {
             let mut guard = self.load_state.lock().await;
-            if self.draining.load(Ordering::Acquire) || self.in_flight.load(Ordering::Acquire) > 0
-            {
+            if self.draining.load(Ordering::Acquire) || self.in_flight.load(Ordering::Acquire) > 0 {
                 return Ok(false);
             }
             match &*guard {
@@ -886,9 +888,10 @@ impl InferenceBackend for LlamaBackend {
 
     fn can_suspend(&self) -> bool {
         !self.config.pin
-            && self.limits.suspend_after.is_some_and(|min_run| {
-                self.gate().is_some_and(|gate| gate.can_suspend(min_run))
-            })
+            && self
+                .limits
+                .suspend_after
+                .is_some_and(|min_run| self.gate().is_some_and(|gate| gate.can_suspend(min_run)))
     }
 
     fn is_suspended(&self) -> bool {
@@ -1142,13 +1145,8 @@ mod tests {
         let mut cfg = test_config();
         cfg.lazy = true;
         let sched = crate::engine::scheduling::Scheduler::new(vec![0]);
-        let backend = LlamaBackend::new(
-            &cfg,
-            sched,
-            0,
-            Arc::new(tokio::sync::Mutex::new(())),
-        )
-        .unwrap();
+        let backend =
+            LlamaBackend::new(&cfg, sched, 0, Arc::new(tokio::sync::Mutex::new(()))).unwrap();
         let state = backend.load_state.lock().await;
         assert!(matches!(&*state, LoadState::Unloaded));
     }
@@ -1158,7 +1156,9 @@ mod tests {
         use crate::engine::scheduling::{ReservationRequest, Scheduler};
         let cfg = test_config();
         let sched = Scheduler::new(vec![1000]);
-        sched.set(0).unwrap()
+        sched
+            .set(0)
+            .unwrap()
             .try_reserve(ReservationRequest {
                 model_id: "other",
                 cost_mb: 1000,
@@ -1167,13 +1167,8 @@ mod tests {
                 in_flight: Arc::new(AtomicU32::new(0)),
             })
             .unwrap();
-        let backend = LlamaBackend::new(
-            &cfg,
-            sched,
-            500,
-            Arc::new(tokio::sync::Mutex::new(())),
-        )
-        .unwrap();
+        let backend =
+            LlamaBackend::new(&cfg, sched, 500, Arc::new(tokio::sync::Mutex::new(()))).unwrap();
         let err = backend.ensure_loaded().await.unwrap_err();
         assert!(matches!(err, EngineError::ModelUnavailable(_)));
         // State must return to Unloaded so a later retry can succeed, and
@@ -1186,13 +1181,8 @@ mod tests {
     async fn ensure_loaded_returns_draining_error() {
         let cfg = test_config();
         let sched = crate::engine::scheduling::Scheduler::new(vec![0]);
-        let backend = LlamaBackend::new(
-            &cfg,
-            sched,
-            0,
-            Arc::new(tokio::sync::Mutex::new(())),
-        )
-        .unwrap();
+        let backend =
+            LlamaBackend::new(&cfg, sched, 0, Arc::new(tokio::sync::Mutex::new(()))).unwrap();
         backend.draining.store(true, Ordering::Release);
         let err = backend.ensure_loaded().await.unwrap_err();
         assert!(matches!(err, EngineError::BackendDraining));
@@ -1202,13 +1192,8 @@ mod tests {
     async fn ensure_loaded_returns_poisoned_error() {
         let cfg = test_config();
         let sched = crate::engine::scheduling::Scheduler::new(vec![0]);
-        let backend = LlamaBackend::new(
-            &cfg,
-            sched,
-            0,
-            Arc::new(tokio::sync::Mutex::new(())),
-        )
-        .unwrap();
+        let backend =
+            LlamaBackend::new(&cfg, sched, 0, Arc::new(tokio::sync::Mutex::new(()))).unwrap();
         backend.poisoned.store(true, Ordering::Release);
         let err = backend.ensure_loaded().await.unwrap_err();
         assert!(matches!(err, EngineError::BackendPoisoned));
@@ -1236,10 +1221,14 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(())),
         )
         .unwrap();
-        let before = backend.last_used_ms.load(std::sync::atomic::Ordering::Acquire);
+        let before = backend
+            .last_used_ms
+            .load(std::sync::atomic::Ordering::Acquire);
         std::thread::sleep(std::time::Duration::from_millis(2));
         backend.touch_last_used();
-        let after = backend.last_used_ms.load(std::sync::atomic::Ordering::Acquire);
+        let after = backend
+            .last_used_ms
+            .load(std::sync::atomic::Ordering::Acquire);
         assert!(after > before, "before={before} after={after}");
     }
 
@@ -1463,13 +1452,8 @@ mod tests {
         use crate::engine::scheduling::{ResolvedPlacement, Scheduler};
         let sched = Scheduler::new(vec![1000, 1000]);
         let cfg = test_config(); // gpus = []
-        let backend = LlamaBackend::new(
-            &cfg,
-            sched,
-            500,
-            Arc::new(tokio::sync::Mutex::new(())),
-        )
-        .unwrap();
+        let backend =
+            LlamaBackend::new(&cfg, sched, 500, Arc::new(tokio::sync::Mutex::new(()))).unwrap();
         let p = backend.placement.lock().await;
         assert!(matches!(&*p, ResolvedPlacement::Auto));
     }
@@ -1480,13 +1464,8 @@ mod tests {
         let sched = Scheduler::new(vec![1000, 1000]);
         let mut cfg = test_config();
         cfg.gpus = vec![1];
-        let backend = LlamaBackend::new(
-            &cfg,
-            sched,
-            500,
-            Arc::new(tokio::sync::Mutex::new(())),
-        )
-        .unwrap();
+        let backend =
+            LlamaBackend::new(&cfg, sched, 500, Arc::new(tokio::sync::Mutex::new(()))).unwrap();
         let p = backend.placement.lock().await;
         match &*p {
             ResolvedPlacement::Resolved(Placement::SingleDevice(n)) => assert_eq!(*n, 1),
@@ -1751,7 +1730,10 @@ mod tests {
         drop(guard);
         let after_drop = backend.last_used_ms.load(Ordering::Acquire);
         assert_eq!(backend.in_flight.load(Ordering::Acquire), 0);
-        assert!(after_drop > before_drop, "before={before_drop} after={after_drop}");
+        assert!(
+            after_drop > before_drop,
+            "before={before_drop} after={after_drop}"
+        );
     }
 
     #[tokio::test]
@@ -2002,7 +1984,10 @@ mod tests {
 
         let caller = tokio::time::timeout(Duration::from_millis(50), backend.load()).await;
         assert!(caller.is_err(), "still waiting for memory");
-        assert!(matches!(&*backend.load_state.lock().await, LoadState::Loading(_)));
+        assert!(matches!(
+            &*backend.load_state.lock().await,
+            LoadState::Loading(_)
+        ));
 
         // Used to hang for good, as the state stayed `Loading`.
         let next = tokio::time::timeout(Duration::from_secs(10), backend.load()).await;

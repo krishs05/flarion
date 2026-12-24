@@ -109,7 +109,10 @@ fn stop_takes_a_string_or_a_list() {
     // "" would match right away and cut the reply to one token.
     assert!(parse(json!({"stop": ""})).unwrap().stop.is_empty());
     let err = parse(json!({"stop": 3})).unwrap_err();
-    assert!(err.contains("expected a string or a list of strings"), "{err}");
+    assert!(
+        err.contains("expected a string or a list of strings"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -117,7 +120,10 @@ fn max_completion_tokens_wins() {
     let max = |v| parse(v).unwrap().max_tokens;
     assert_eq!(max(json!({"max_completion_tokens": 7})), 7);
     assert_eq!(max(json!({"max_tokens": 9, "max_completion_tokens": 7})), 7);
-    assert_eq!(max(json!({"max_tokens": 9, "max_completion_tokens": null})), 9);
+    assert_eq!(
+        max(json!({"max_tokens": 9, "max_completion_tokens": null})),
+        9
+    );
 }
 
 #[test]
@@ -138,12 +144,17 @@ fn a_request_survives_its_own_serialization() {
 
 #[test]
 fn message_content_forms() {
-    let content = |msg: Value| {
-        parse(json!({"messages": [msg]})).map(|r| r.messages[0].content.clone())
-    };
+    let content =
+        |msg: Value| parse(json!({"messages": [msg]})).map(|r| r.messages[0].content.clone());
     let parts = json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]);
-    assert_eq!(content(json!({"role": "user", "content": parts})).unwrap(), "ab");
-    assert_eq!(content(json!({"role": "assistant", "content": null})).unwrap(), "");
+    assert_eq!(
+        content(json!({"role": "user", "content": parts})).unwrap(),
+        "ab"
+    );
+    assert_eq!(
+        content(json!({"role": "assistant", "content": null})).unwrap(),
+        ""
+    );
     assert_eq!(content(json!({"role": "assistant"})).unwrap(), "");
     let err = content(json!({"role": "user", "content": null})).unwrap_err();
     assert!(err.contains("content: required for role 'user'"), "{err}");
@@ -171,11 +182,23 @@ async fn unsupported_fields_get_a_precise_400() {
         (json!({"top_logprobs": 3}), "logprobs"),
         (json!({"logit_bias": {"5": 1}}), "logit_bias"),
         (json!({"functions": []}), "use tools"),
-        (json!({"frequency_penalty": 3}), "frequency_penalty: must be"),
-        (json!({"presence_penalty": -2.5}), "presence_penalty: must be"),
+        (
+            json!({"frequency_penalty": 3}),
+            "frequency_penalty: must be",
+        ),
+        (
+            json!({"presence_penalty": -2.5}),
+            "presence_penalty: must be",
+        ),
         (json!({"temperature": "hot"}), "temperature: invalid type"),
-        (json!({"response_format": {"type": "xml"}}), "unknown variant `xml`"),
-        (json!({"response_format": {"type": "json_schema"}}), "missing field `json_schema`"),
+        (
+            json!({"response_format": {"type": "xml"}}),
+            "unknown variant `xml`",
+        ),
+        (
+            json!({"response_format": {"type": "json_schema"}}),
+            "missing field `json_schema`",
+        ),
         (
             json!({"response_format": {"type": "json_schema", "json_schema": {"name": "x"}}}),
             "must be a JSON Schema object",
@@ -200,7 +223,10 @@ async fn unsupported_fields_get_a_precise_400() {
 async fn body_errors_use_the_openai_envelope() {
     let json = "application/json";
     assert_rejected(send_raw(app(mock()), json, "{".into()).await, "JSON");
-    assert_rejected(send_raw(app(mock()), json, "{}".into()).await, "missing field `model`");
+    assert_rejected(
+        send_raw(app(mock()), json, "{}".into()).await,
+        "missing field `model`",
+    );
 
     let (status, body) = send_raw(app(mock()), "text/plain", "{}".into()).await;
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -224,7 +250,10 @@ async fn schemas_the_grammar_cannot_express_get_a_400() {
         for stream in [false, true] {
             let mut extra = format(schema.clone());
             extra["stream"] = json!(stream);
-            assert_rejected(send(local(), extra).await, "invalid or unsupported JSON Schema");
+            assert_rejected(
+                send(local(), extra).await,
+                "invalid or unsupported JSON Schema",
+            );
         }
     }
     // A good schema passes validation; only the missing model file stops it.
@@ -240,8 +269,14 @@ async fn anthropic_refuses_parameters_it_would_drop() {
         Arc::new(AnthropicBackend::new(&cfg).unwrap())
     };
     for (extra, needle) in [
-        (json!({"response_format": {"type": "json_object"}}), "response_format: not supported"),
-        (json!({"presence_penalty": 1, "stream": true}), "presence_penalty: not supported"),
+        (
+            json!({"response_format": {"type": "json_object"}}),
+            "response_format: not supported",
+        ),
+        (
+            json!({"presence_penalty": 1, "stream": true}),
+            "presence_penalty: not supported",
+        ),
     ] {
         assert_rejected(send(backend(), extra).await, needle);
     }

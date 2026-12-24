@@ -13,8 +13,8 @@ use llama_cpp_2::context::LlamaContext;
 use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams, RopeScalingType};
 use llama_cpp_2::llama_backend::LlamaBackend as LlamaCppBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::LlamaModel;
+use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 
@@ -27,7 +27,9 @@ use crate::error::EngineError;
 
 use super::protocol::{InFlightGuard, WorkerCommand};
 use super::reply_text::ReplyText;
-use super::suspend::{CarrySlot, Carried, FileId, LoadArgs, LocalLimits, SavedSeq, SuspendGate, Wake};
+use super::suspend::{
+    Carried, CarrySlot, FileId, LoadArgs, LocalLimits, SavedSeq, SuspendGate, Wake,
+};
 use super::template::PromptFormatter;
 
 const DEFAULT_BATCH_SIZE: usize = 2048;
@@ -461,9 +463,7 @@ pub(super) fn find_ngram_draft_into(
     if let Some((start, _)) = best {
         let follow_start = start + n;
         let follow_end = (follow_start + max_draft).min(total_len);
-        out.extend(
-            (follow_start..follow_end).map(|i| prefix.get(i).copied().unwrap_or(tail)),
-        );
+        out.extend((follow_start..follow_end).map(|i| prefix.get(i).copied().unwrap_or(tail)));
     }
 }
 
@@ -484,7 +484,8 @@ pub(super) fn count_accepted_draft(draft: &[LlamaToken], verified: &[LlamaToken]
 pub(super) struct NgramPool {
     max_entries: usize,
     order: VecDeque<[LlamaToken; SPEC_NGRAM_PRIMARY]>,
-    entries: HashMap<[LlamaToken; SPEC_NGRAM_PRIMARY], ([LlamaToken; NGRAM_POOL_MAX_CONTINUATION], u8)>,
+    entries:
+        HashMap<[LlamaToken; SPEC_NGRAM_PRIMARY], ([LlamaToken; NGRAM_POOL_MAX_CONTINUATION], u8)>,
 }
 
 impl NgramPool {
@@ -609,9 +610,7 @@ pub(super) fn pick_batch_slot_and_donor(
     let (lru_idle_slot, _) = best_idle_lru?;
 
     match (best_idle_match, best_any_match) {
-        (Some((idle_slot, idle_prefix, _)), Some((_, any_prefix)))
-            if idle_prefix >= any_prefix =>
-        {
+        (Some((idle_slot, idle_prefix, _)), Some((_, any_prefix))) if idle_prefix >= any_prefix => {
             Some(SlotAdmissionPlan {
                 dst_slot: idle_slot,
                 donor_slot: Some(idle_slot),
@@ -654,9 +653,12 @@ pub(super) fn resolve_grammar_gbnf(
     match response_format {
         None | Some(ResponseFormat::Text) => Ok(None),
         Some(ResponseFormat::JsonObject) => {
-            let gbnf = llama_cpp_2::json_schema_to_grammar(r#"{"type":"object"}"#).map_err(|e| {
-                EngineError::InferenceFailed(format!("failed to compile json_object grammar: {e}"))
-            })?;
+            let gbnf =
+                llama_cpp_2::json_schema_to_grammar(r#"{"type":"object"}"#).map_err(|e| {
+                    EngineError::InferenceFailed(format!(
+                        "failed to compile json_object grammar: {e}"
+                    ))
+                })?;
             Ok(Some(gbnf))
         }
         Some(ResponseFormat::JsonSchema { json_schema }) => {
@@ -689,10 +691,7 @@ pub(super) fn resolve_grammar_gbnf(
 /// Whether `build_sampler` adds a grammar. Grammar samplers point into the
 /// model's vocabulary, so such a reply cannot outlive the loaded model.
 fn uses_grammar(request: &ChatCompletionRequest) -> bool {
-    !matches!(
-        request.response_format,
-        None | Some(ResponseFormat::Text)
-    )
+    !matches!(request.response_format, None | Some(ResponseFormat::Text))
 }
 
 pub(super) fn build_sampler(
@@ -764,7 +763,9 @@ pub(super) fn unix_timestamp() -> i64 {
 
 /// Event emitted by `ModelAdapter::generate` to its callback.
 pub(super) enum GenerationEvent<'a> {
-    Token { text: &'a str },
+    Token {
+        text: &'a str,
+    },
     /// No new text yet (reading the prompt, or suspended). Lets the callback
     /// end a run whose client is gone.
     Waiting,
@@ -854,9 +855,7 @@ fn decode_piece(
 ) {
     bytes.clear();
     out.clear();
-    model
-        .vocab()
-        .token_to_piece_into(token, bytes, false, None);
+    model.vocab().token_to_piece_into(token, bytes, false, None);
     out.reserve(decoder.max_utf8_buffer_length(bytes.len()).unwrap_or(0));
     let _ = decoder.decode_to_string(bytes, out, false);
 }
@@ -872,9 +871,8 @@ fn llama_cpp_backend() -> Result<&'static LlamaCppBackend, EngineError> {
         return Ok(b);
     }
     super::cpu::load_backends().map_err(EngineError::ModelLoadFailed)?;
-    let b = LlamaCppBackend::init().map_err(|e| {
-        EngineError::ModelLoadFailed(format!("failed to init llama backend: {e}"))
-    })?;
+    let b = LlamaCppBackend::init()
+        .map_err(|e| EngineError::ModelLoadFailed(format!("failed to init llama backend: {e}")))?;
     let leaked: &'static LlamaCppBackend = Box::leak(Box::new(b));
     *guard = Some(leaked);
     Ok(leaked)
@@ -1166,7 +1164,9 @@ impl LlamaAdapter {
             match self.load(config, args.main_gpu, &args.devices, args.split_mode) {
                 Ok(()) => return Ok(true),
                 Err(e) if attempt == RELOAD_ATTEMPTS => return Err(e),
-                Err(e) => warn!(model_id = %config.id, error = %e, attempt, "reload failed; retrying"),
+                Err(e) => {
+                    warn!(model_id = %config.id, error = %e, attempt, "reload failed; retrying")
+                }
             }
             attempt += 1;
         }
@@ -1187,9 +1187,9 @@ impl LlamaAdapter {
             prefix_cache,
             ..
         } = &mut *state;
-        let Some(saved) =
-            LlamaState::save_seq(ctx, 0, cached_tokens, &self.limits, || prefix_cache.drop_oldest())
-        else {
+        let Some(saved) = LlamaState::save_seq(ctx, 0, cached_tokens, &self.limits, || {
+            prefix_cache.drop_oldest()
+        }) else {
             // Too large to keep: this reply runs to its end.
             self.gate.leave_reply();
             crate::metrics::record_suspend(&config.id, "refused");
@@ -1280,9 +1280,7 @@ impl ModelAdapter for LlamaAdapter {
         }
         if !devices.is_empty() {
             params = params.with_devices(devices).map_err(|e| {
-                EngineError::ModelLoadFailed(format!(
-                    "failed to set devices {devices:?}: {e}"
-                ))
+                EngineError::ModelLoadFailed(format!("failed to set devices {devices:?}: {e}"))
             })?;
         }
 
@@ -1305,9 +1303,8 @@ impl ModelAdapter for LlamaAdapter {
             .batch_size
             .map_or(DEFAULT_BATCH_SIZE, |b| b.max(1) as usize);
         let batch_capacity = configured_batch.min(context_size);
-        let n_batch = u32::try_from(batch_capacity).map_err(|_| {
-            EngineError::ModelLoadFailed("n_batch does not fit in u32".into())
-        })?;
+        let n_batch = u32::try_from(batch_capacity)
+            .map_err(|_| EngineError::ModelLoadFailed("n_batch does not fit in u32".into()))?;
         let n_ubatch = config
             .ubatch_size
             .map_or(DEFAULT_UBATCH_SIZE, |u| u.max(1))
@@ -1475,7 +1472,9 @@ impl ModelAdapter for LlamaAdapter {
         config: &ModelConfig,
         on_event: &mut dyn FnMut(GenerationEvent<'_>) -> ControlFlow<()>,
     ) -> Result<GenerationResult, EngineError> {
-        if !self.ensure_loaded(config, &mut || on_event(GenerationEvent::Waiting).is_break())? {
+        if !self.ensure_loaded(config, &mut || {
+            on_event(GenerationEvent::Waiting).is_break()
+        })? {
             return Ok(GenerationResult::canceled());
         }
         let state = self.state.as_mut().expect("ensured above");
@@ -1599,17 +1598,25 @@ impl ModelAdapter for LlamaAdapter {
 
         let carried = {
             let mut carry = self.carry.lock().unwrap_or_else(PoisonError::into_inner);
-            carry.take().filter(|c| c.file.is_some() && c.file == self.file)
+            carry
+                .take()
+                .filter(|c| c.file.is_some() && c.file == self.file)
         };
         if let Some(mut carried) = carried {
             *ngram_pool = carried.ngram_pool;
             // Most recent first, in case not all of them fit.
             for slot in &mut slots {
-                let Some(saved) = carried.seqs.pop() else { break };
+                let Some(saved) = carried.seqs.pop() else {
+                    break;
+                };
                 // SAFETY: saved by `state_seq_get_data_ext` from the same model
                 // file and configuration.
                 let restored = unsafe {
-                    ctx.state_seq_set_data_ext(&saved.data, slot.seq_id, LlamaStateSeqFlags::empty())
+                    ctx.state_seq_set_data_ext(
+                        &saved.data,
+                        slot.seq_id,
+                        LlamaStateSeqFlags::empty(),
+                    )
                 };
                 if restored {
                     slot.tokens = saved.tokens;
@@ -1640,7 +1647,9 @@ impl ModelAdapter for LlamaAdapter {
                             .iter()
                             .filter(|s| s.tokens.len() >= MIN_SNAPSHOT_TOKENS)
                             .map_while(|s| {
-                                LlamaState::save_seq(ctx, s.seq_id, &s.tokens, &self.limits, || false)
+                                LlamaState::save_seq(ctx, s.seq_id, &s.tokens, &self.limits, || {
+                                    false
+                                })
                             })
                             .collect();
                         seqs.reverse();
@@ -1867,9 +1876,7 @@ impl ModelAdapter for LlamaAdapter {
                     let Some(victim) = slots
                         .iter()
                         .enumerate()
-                        .filter(|(_, s)| {
-                            matches!(s.phase, SlotPhase::Idle) && !s.tokens.is_empty()
-                        })
+                        .filter(|(_, s)| matches!(s.phase, SlotPhase::Idle) && !s.tokens.is_empty())
                         .min_by_key(|(_, s)| s.last_used_tick)
                         .map(|(idx, _)| idx)
                     else {
@@ -1937,9 +1944,10 @@ impl ModelAdapter for LlamaAdapter {
             for &(slot_idx, batch_idx) in &sample_targets {
                 let slot = &mut slots[slot_idx];
                 let drafted = match &mut slot.phase {
-                    SlotPhase::Decode { req, .. } => {
-                        req.spec.as_mut().map_or_else(Vec::new, |s| std::mem::take(&mut s.draft))
-                    }
+                    SlotPhase::Decode { req, .. } => req
+                        .spec
+                        .as_mut()
+                        .map_or_else(Vec::new, |s| std::mem::take(&mut s.draft)),
                     _ => continue,
                 };
                 let decoded_len = slot.tokens.len() + drafted.len();
@@ -2116,10 +2124,12 @@ impl BatchSlot {
 
     fn drain_outbox(&mut self) {
         let chunks = match &self.phase {
-            SlotPhase::Prefill { req, .. } | SlotPhase::Decode { req, .. } => match &req.responder {
-                SlotResponder::Stream { chunks, .. } => chunks,
-                SlotResponder::Unary { .. } => return,
-            },
+            SlotPhase::Prefill { req, .. } | SlotPhase::Decode { req, .. } => {
+                match &req.responder {
+                    SlotResponder::Stream { chunks, .. } => chunks,
+                    SlotResponder::Unary { .. } => return,
+                }
+            }
             SlotPhase::Finishing { chunks, .. } => chunks,
             SlotPhase::Idle => return,
         };
@@ -2361,15 +2371,14 @@ fn admit_batch_command(
         tokio::sync::oneshot::Sender<Result<(), EngineError>>,
     );
 
-    let fail_early = |err: EngineError,
-                      unary_ack: Option<UnaryAck>,
-                      stream_pair: Option<StreamReplyPair>| {
-        if let Some(ack) = unary_ack {
-            let _ = ack.send(Err(err));
-        } else if let Some((_, done)) = stream_pair {
-            let _ = done.send(Err(err));
-        }
-    };
+    let fail_early =
+        |err: EngineError, unary_ack: Option<UnaryAck>, stream_pair: Option<StreamReplyPair>| {
+            if let Some(ack) = unary_ack {
+                let _ = ack.send(Err(err));
+            } else if let Some((_, done)) = stream_pair {
+                let _ = done.send(Err(err));
+            }
+        };
 
     let tokens = match formatter.prompt_tokens(model, &request) {
         Ok(t) => t,
@@ -2683,7 +2692,12 @@ impl LlamaState {
                     reply.context_size,
                     self.batch_capacity,
                 );
-                spec.propose(&self.cached_tokens, reply.pending_token, &self.ngram_pool, limit);
+                spec.propose(
+                    &self.cached_tokens,
+                    reply.pending_token,
+                    &self.ngram_pool,
+                    limit,
+                );
                 std::mem::take(&mut spec.draft)
             }
             None => Vec::new(),
@@ -2724,7 +2738,8 @@ impl LlamaState {
         let keep = self.cached_tokens.len();
         if keep < pos + 1 + draft.len()
             && !matches!(
-                self.ctx.clear_kv_cache_seq(Some(0), Some(keep as u32), None),
+                self.ctx
+                    .clear_kv_cache_seq(Some(0), Some(keep as u32), None),
                 Ok(true)
             )
         {
@@ -2964,13 +2979,28 @@ mod scripted_adapter_tests {
     #[test]
     fn scripted_load_succeeds_by_default() {
         let mut a = ScriptedAdapter::new(vec![]);
-        assert!(a.load(&minimal_cfg(), 0, &[], llama_cpp_2::model::params::LlamaSplitMode::None).is_ok());
+        assert!(
+            a.load(
+                &minimal_cfg(),
+                0,
+                &[],
+                llama_cpp_2::model::params::LlamaSplitMode::None
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn scripted_load_fails_when_step_requests() {
         let mut a = ScriptedAdapter::new(vec![ScriptStep::LoadFails("boom".into())]);
-        let err = a.load(&minimal_cfg(), 0, &[], llama_cpp_2::model::params::LlamaSplitMode::None).unwrap_err();
+        let err = a
+            .load(
+                &minimal_cfg(),
+                0,
+                &[],
+                llama_cpp_2::model::params::LlamaSplitMode::None,
+            )
+            .unwrap_err();
         assert!(matches!(err, EngineError::ModelLoadFailed(ref m) if m == "boom"));
     }
 
@@ -2982,7 +3012,13 @@ mod scripted_adapter_tests {
             ScriptStep::Token("world".into()),
             ScriptStep::Eog,
         ]);
-        a.load(&minimal_cfg(), 0, &[], llama_cpp_2::model::params::LlamaSplitMode::None).unwrap();
+        a.load(
+            &minimal_cfg(),
+            0,
+            &[],
+            llama_cpp_2::model::params::LlamaSplitMode::None,
+        )
+        .unwrap();
         let mut events = Vec::new();
         let result = a
             .generate(&minimal_req(), &minimal_cfg(), &mut |e| {
@@ -3008,7 +3044,13 @@ mod scripted_adapter_tests {
             ScriptStep::Token("c".into()),
             ScriptStep::Eog,
         ]);
-        a.load(&minimal_cfg(), 0, &[], llama_cpp_2::model::params::LlamaSplitMode::None).unwrap();
+        a.load(
+            &minimal_cfg(),
+            0,
+            &[],
+            llama_cpp_2::model::params::LlamaSplitMode::None,
+        )
+        .unwrap();
         let mut count = 0;
         let result = a
             .generate(&minimal_req(), &minimal_cfg(), &mut |_| {
@@ -3029,7 +3071,13 @@ mod scripted_adapter_tests {
     #[should_panic(expected = "PanicOnSample")]
     fn scripted_generate_panics_on_script_step() {
         let mut a = ScriptedAdapter::new(vec![ScriptStep::PanicOnSample]);
-        a.load(&minimal_cfg(), 0, &[], llama_cpp_2::model::params::LlamaSplitMode::None).unwrap();
+        a.load(
+            &minimal_cfg(),
+            0,
+            &[],
+            llama_cpp_2::model::params::LlamaSplitMode::None,
+        )
+        .unwrap();
         let _ = a.generate(&minimal_req(), &minimal_cfg(), &mut |_| {
             ControlFlow::Continue(())
         });
@@ -3060,8 +3108,14 @@ mod perf_helper_tests {
     #[test]
     fn longest_common_prefix_cases() {
         assert_eq!(longest_common_prefix(&toks(&[]), &toks(&[1, 2])), 0);
-        assert_eq!(longest_common_prefix(&toks(&[1, 2, 3]), &toks(&[1, 2, 9])), 2);
-        assert_eq!(longest_common_prefix(&toks(&[1, 2, 3]), &toks(&[1, 2, 3])), 3);
+        assert_eq!(
+            longest_common_prefix(&toks(&[1, 2, 3]), &toks(&[1, 2, 9])),
+            2
+        );
+        assert_eq!(
+            longest_common_prefix(&toks(&[1, 2, 3]), &toks(&[1, 2, 3])),
+            3
+        );
         assert_eq!(longest_common_prefix(&toks(&[4, 5]), &toks(&[1, 2, 3])), 0);
     }
 
@@ -3069,7 +3123,10 @@ mod perf_helper_tests {
     fn reusable_prefix_always_leaves_one_token_to_decode() {
         assert_eq!(reusable_prefix_len(&toks(&[1, 2, 3]), &toks(&[])), 0);
         assert_eq!(reusable_prefix_len(&toks(&[1, 2, 3]), &toks(&[1, 2, 3])), 2);
-        assert_eq!(reusable_prefix_len(&toks(&[1, 2, 3]), &toks(&[1, 2, 3, 4])), 3);
+        assert_eq!(
+            reusable_prefix_len(&toks(&[1, 2, 3]), &toks(&[1, 2, 3, 4])),
+            3
+        );
         assert_eq!(reusable_prefix_len(&toks(&[1, 2, 3]), &toks(&[1])), 0);
         assert_eq!(reusable_prefix_len(&toks(&[1, 2, 3]), &toks(&[9, 8])), 0);
     }
@@ -3105,8 +3162,16 @@ mod perf_helper_tests {
         // Third insert evicts LRU (start=0).
         assert!(cache.insert(snap(200, 40)));
         assert_eq!(cache.len(), 2);
-        assert!(cache.find_best_match(&(0..40).map(LlamaToken).collect::<Vec<_>>(), 0).is_none());
-        assert!(cache.find_best_match(&(100..140).map(LlamaToken).collect::<Vec<_>>(), 0).is_some());
+        assert!(
+            cache
+                .find_best_match(&(0..40).map(LlamaToken).collect::<Vec<_>>(), 0)
+                .is_none()
+        );
+        assert!(
+            cache
+                .find_best_match(&(100..140).map(LlamaToken).collect::<Vec<_>>(), 0)
+                .is_some()
+        );
     }
 
     #[test]
@@ -3131,22 +3196,58 @@ mod perf_helper_tests {
     #[test]
     fn kv_cache_quant_maps_all_variants() {
         assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::F16), KvCacheType::F16);
-        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Bf16), KvCacheType::BF16);
-        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q8_0), KvCacheType::Q8_0);
-        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q5_1), KvCacheType::Q5_1);
-        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q5_0), KvCacheType::Q5_0);
-        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q4_1), KvCacheType::Q4_1);
-        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q4_0), KvCacheType::Q4_0);
-        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Iq4Nl), KvCacheType::IQ4_NL);
-        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q4K), KvCacheType::Q4_K);
-        assert_eq!(kv_cache_quant_to_llama(KvCacheQuant::Q5K), KvCacheType::Q5_K);
+        assert_eq!(
+            kv_cache_quant_to_llama(KvCacheQuant::Bf16),
+            KvCacheType::BF16
+        );
+        assert_eq!(
+            kv_cache_quant_to_llama(KvCacheQuant::Q8_0),
+            KvCacheType::Q8_0
+        );
+        assert_eq!(
+            kv_cache_quant_to_llama(KvCacheQuant::Q5_1),
+            KvCacheType::Q5_1
+        );
+        assert_eq!(
+            kv_cache_quant_to_llama(KvCacheQuant::Q5_0),
+            KvCacheType::Q5_0
+        );
+        assert_eq!(
+            kv_cache_quant_to_llama(KvCacheQuant::Q4_1),
+            KvCacheType::Q4_1
+        );
+        assert_eq!(
+            kv_cache_quant_to_llama(KvCacheQuant::Q4_0),
+            KvCacheType::Q4_0
+        );
+        assert_eq!(
+            kv_cache_quant_to_llama(KvCacheQuant::Iq4Nl),
+            KvCacheType::IQ4_NL
+        );
+        assert_eq!(
+            kv_cache_quant_to_llama(KvCacheQuant::Q4K),
+            KvCacheType::Q4_K
+        );
+        assert_eq!(
+            kv_cache_quant_to_llama(KvCacheQuant::Q5K),
+            KvCacheType::Q5_K
+        );
     }
 
     #[test]
     fn rope_scaling_maps_all_variants() {
-        assert_eq!(rope_scaling_to_llama(RopeScalingMode::None), RopeScalingType::None);
-        assert_eq!(rope_scaling_to_llama(RopeScalingMode::Linear), RopeScalingType::Linear);
-        assert_eq!(rope_scaling_to_llama(RopeScalingMode::Yarn), RopeScalingType::Yarn);
+        assert_eq!(
+            rope_scaling_to_llama(RopeScalingMode::None),
+            RopeScalingType::None
+        );
+        assert_eq!(
+            rope_scaling_to_llama(RopeScalingMode::Linear),
+            RopeScalingType::Linear
+        );
+        assert_eq!(
+            rope_scaling_to_llama(RopeScalingMode::Yarn),
+            RopeScalingType::Yarn
+        );
     }
 
     #[test]
@@ -3160,11 +3261,13 @@ mod perf_helper_tests {
             }))
         };
         // Overflowed the stack inside llama.cpp, which no `catch` survives.
-        assert!(convert(serde_json::json!({
-            "allOf": [{"$ref": "#/$defs/a"}],
-            "$defs": {"a": {"$ref": "#/$defs/a"}},
-        }))
-        .is_err());
+        assert!(
+            convert(serde_json::json!({
+                "allOf": [{"$ref": "#/$defs/a"}],
+                "$defs": {"a": {"$ref": "#/$defs/a"}},
+            }))
+            .is_err()
+        );
 
         // Close to the limit: 380 nested definitions.
         let mut defs = serde_json::Map::new();
@@ -3183,7 +3286,11 @@ mod perf_helper_tests {
     fn resolve_grammar_handles_text_json_object_and_schema() {
         use crate::api::types::JsonSchemaSpec;
         assert!(resolve_grammar_gbnf(None).unwrap().is_none());
-        assert!(resolve_grammar_gbnf(Some(&ResponseFormat::Text)).unwrap().is_none());
+        assert!(
+            resolve_grammar_gbnf(Some(&ResponseFormat::Text))
+                .unwrap()
+                .is_none()
+        );
 
         let obj_gbnf = resolve_grammar_gbnf(Some(&ResponseFormat::JsonObject))
             .unwrap()
@@ -3219,8 +3326,14 @@ mod perf_helper_tests {
         assert_eq!(find_ngram_draft(&toks(&[1, 2]), 3, 4), toks(&[]));
         assert_eq!(find_ngram_draft(&toks(&[1, 2, 3]), 3, 4), toks(&[]));
         assert_eq!(find_ngram_draft(&toks(&[1, 2, 3, 4]), 0, 4), toks(&[]));
-        assert_eq!(find_ngram_draft(&toks(&[1, 2, 3, 1, 2, 3]), 3, 0), toks(&[]));
-        assert_eq!(find_ngram_draft(&toks(&[1, 2, 3, 4, 5, 6, 7]), 3, 4), toks(&[]));
+        assert_eq!(
+            find_ngram_draft(&toks(&[1, 2, 3, 1, 2, 3]), 3, 0),
+            toks(&[])
+        );
+        assert_eq!(
+            find_ngram_draft(&toks(&[1, 2, 3, 4, 5, 6, 7]), 3, 4),
+            toks(&[])
+        );
     }
 
     #[test]
@@ -3260,8 +3373,7 @@ mod perf_helper_tests {
     }
 
     fn speculator(max: Option<usize>, enabled: Option<bool>) -> Option<Speculator> {
-        let mut cfg: ModelConfig =
-            toml::from_str("id = \"m\"\nbackend = \"local\"").unwrap();
+        let mut cfg: ModelConfig = toml::from_str("id = \"m\"\nbackend = \"local\"").unwrap();
         cfg.speculative_draft_max = max;
         cfg.speculative_ngram = enabled;
         Speculator::for_model(&cfg)
@@ -3300,11 +3412,26 @@ mod perf_helper_tests {
     #[test]
     fn count_accepted_draft_cases() {
         assert_eq!(count_accepted_draft(&toks(&[]), &toks(&[])), 0);
-        assert_eq!(count_accepted_draft(&toks(&[1, 2, 3]), &toks(&[1, 2, 3])), 3);
-        assert_eq!(count_accepted_draft(&toks(&[1, 2, 3]), &toks(&[1, 2, 9])), 2);
-        assert_eq!(count_accepted_draft(&toks(&[1, 2, 3]), &toks(&[9, 2, 3])), 0);
-        assert_eq!(count_accepted_draft(&toks(&[1, 2]), &toks(&[1, 2, 3, 4])), 2);
-        assert_eq!(count_accepted_draft(&toks(&[1, 2, 3, 4]), &toks(&[1, 2])), 2);
+        assert_eq!(
+            count_accepted_draft(&toks(&[1, 2, 3]), &toks(&[1, 2, 3])),
+            3
+        );
+        assert_eq!(
+            count_accepted_draft(&toks(&[1, 2, 3]), &toks(&[1, 2, 9])),
+            2
+        );
+        assert_eq!(
+            count_accepted_draft(&toks(&[1, 2, 3]), &toks(&[9, 2, 3])),
+            0
+        );
+        assert_eq!(
+            count_accepted_draft(&toks(&[1, 2]), &toks(&[1, 2, 3, 4])),
+            2
+        );
+        assert_eq!(
+            count_accepted_draft(&toks(&[1, 2, 3, 4]), &toks(&[1, 2])),
+            2
+        );
     }
 
     #[test]
@@ -3314,12 +3441,30 @@ mod perf_helper_tests {
             SPEC_MAX_DRAFT
         );
         assert_eq!(choose_speculative_draft_cap(12, 100, 10, 4096, 2048), 12);
-        assert_eq!(choose_speculative_draft_cap(SPEC_MAX_DRAFT, 1, 10, 4096, 2048), 0);
-        assert_eq!(choose_speculative_draft_cap(SPEC_MAX_DRAFT, 3, 10, 4096, 2048), 2);
-        assert_eq!(choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 4095, 4096, 2048), 0);
-        assert_eq!(choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 4093, 4096, 2048), 2);
-        assert_eq!(choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 10, 4096, 1), 0);
-        assert_eq!(choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 10, 4096, 4), 3);
+        assert_eq!(
+            choose_speculative_draft_cap(SPEC_MAX_DRAFT, 1, 10, 4096, 2048),
+            0
+        );
+        assert_eq!(
+            choose_speculative_draft_cap(SPEC_MAX_DRAFT, 3, 10, 4096, 2048),
+            2
+        );
+        assert_eq!(
+            choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 4095, 4096, 2048),
+            0
+        );
+        assert_eq!(
+            choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 4093, 4096, 2048),
+            2
+        );
+        assert_eq!(
+            choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 10, 4096, 1),
+            0
+        );
+        assert_eq!(
+            choose_speculative_draft_cap(SPEC_MAX_DRAFT, 100, 10, 4096, 4),
+            3
+        );
     }
 
     #[test]
@@ -3417,10 +3562,13 @@ mod perf_helper_tests {
 
         // All slots active -> None.
         let refs = [s0.as_slice(), s1.as_slice(), s2.as_slice()];
-        assert!(pick_batch_slot_and_donor(&refs, &[false, false, false], &[1, 2, 3], &query).is_none());
+        assert!(
+            pick_batch_slot_and_donor(&refs, &[false, false, false], &[1, 2, 3], &query).is_none()
+        );
 
         // Idle slot 0 matches 5 (leaves >= 1 token of 6-token query) -> in-place reuse.
-        let plan = pick_batch_slot_and_donor(&refs, &[true, true, true], &[10, 5, 1], &query).unwrap();
+        let plan =
+            pick_batch_slot_and_donor(&refs, &[true, true, true], &[10, 5, 1], &query).unwrap();
         assert_eq!(
             plan,
             SlotAdmissionPlan {
@@ -3431,7 +3579,8 @@ mod perf_helper_tests {
         );
 
         // Active slot 0 has strictly longer match (5 vs idle slot 1's 3) -> fork onto LRU idle slot 2.
-        let plan = pick_batch_slot_and_donor(&refs, &[false, true, true], &[10, 8, 2], &query).unwrap();
+        let plan =
+            pick_batch_slot_and_donor(&refs, &[false, true, true], &[10, 8, 2], &query).unwrap();
         assert_eq!(
             plan,
             SlotAdmissionPlan {
@@ -3443,8 +3592,8 @@ mod perf_helper_tests {
 
         // No prefix matches anywhere -> fresh prefill onto LRU idle slot 2.
         let unrelated = toks(&[100, 101, 102]);
-        let plan =
-            pick_batch_slot_and_donor(&refs, &[false, true, true], &[10, 8, 2], &unrelated).unwrap();
+        let plan = pick_batch_slot_and_donor(&refs, &[false, true, true], &[10, 8, 2], &unrelated)
+            .unwrap();
         assert_eq!(
             plan,
             SlotAdmissionPlan {
@@ -3458,7 +3607,10 @@ mod perf_helper_tests {
     #[test]
     fn prefill_chunk_cap_protects_active_decode_latency() {
         assert_eq!(prefill_chunk_cap(1024, false), 1024);
-        assert_eq!(prefill_chunk_cap(1024, true), BATCH_PREFILL_CHUNK_WITH_DECODE);
+        assert_eq!(
+            prefill_chunk_cap(1024, true),
+            BATCH_PREFILL_CHUNK_WITH_DECODE
+        );
         assert_eq!(prefill_chunk_cap(64, true), 64);
         assert_eq!(prefill_chunk_cap(0, true), 0);
     }

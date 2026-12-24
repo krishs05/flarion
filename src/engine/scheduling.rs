@@ -218,7 +218,11 @@ impl ResidentSet {
                 if entry.in_flight.load(Ordering::Acquire) > 0 {
                     return None;
                 }
-                Some((id.clone(), entry.cost_mb, entry.last_used_ms.load(Ordering::Acquire)))
+                Some((
+                    id.clone(),
+                    entry.cost_mb,
+                    entry.last_used_ms.load(Ordering::Acquire),
+                ))
             })
             .collect();
 
@@ -257,7 +261,11 @@ impl ResidentSet {
             if entry.in_flight.load(Ordering::Acquire) == 0 {
                 sum = sum.saturating_add(entry.cost_mb);
             } else if can_suspend(id) {
-                busy.push((entry.last_used_ms.load(Ordering::Acquire), id, entry.cost_mb));
+                busy.push((
+                    entry.last_used_ms.load(Ordering::Acquire),
+                    id,
+                    entry.cost_mb,
+                ));
             }
         }
         busy.sort();
@@ -552,7 +560,9 @@ mod tests {
     #[test]
     fn placement_per_device_cost_split_remainder_on_first() {
         // Uneven total: 1001 / 3 = 333 r 2. First gets 335, rest get 333.
-        let p = Placement::TensorSplit { gpus: vec![0, 1, 2] };
+        let p = Placement::TensorSplit {
+            gpus: vec![0, 1, 2],
+        };
         assert_eq!(p.per_device_cost(1001), vec![(0, 335), (1, 333), (2, 333)]);
     }
 
@@ -567,7 +577,9 @@ mod tests {
 
     #[test]
     fn placement_to_llama_args_tensor_split() {
-        let p = Placement::TensorSplit { gpus: vec![0, 1, 2] };
+        let p = Placement::TensorSplit {
+            gpus: vec![0, 1, 2],
+        };
         let (main_gpu, devices, mode) = p.to_llama_args();
         assert_eq!(main_gpu, 0);
         assert_eq!(devices, vec![0usize, 1, 2]);
@@ -787,9 +799,12 @@ mod tests {
     #[test]
     fn pick_eviction_candidates_returns_lru_first() {
         let set = ResidentSet::new(10_000);
-        set.try_reserve(mk_entry_req("a", 3000, false, 300, 0)).unwrap();
-        set.try_reserve(mk_entry_req("b", 3000, false, 100, 0)).unwrap();
-        set.try_reserve(mk_entry_req("c", 3000, false, 200, 0)).unwrap();
+        set.try_reserve(mk_entry_req("a", 3000, false, 300, 0))
+            .unwrap();
+        set.try_reserve(mk_entry_req("b", 3000, false, 100, 0))
+            .unwrap();
+        set.try_reserve(mk_entry_req("c", 3000, false, 200, 0))
+            .unwrap();
         let victims = set.pick_eviction_candidates(3000).unwrap();
         assert_eq!(victims, vec!["b".to_string()]);
     }
@@ -797,8 +812,10 @@ mod tests {
     #[test]
     fn pick_eviction_candidates_skips_pinned() {
         let set = ResidentSet::new(10_000);
-        set.try_reserve(mk_entry_req("pinned_old", 3000, true, 100, 0)).unwrap();
-        set.try_reserve(mk_entry_req("unpinned_new", 3000, false, 500, 0)).unwrap();
+        set.try_reserve(mk_entry_req("pinned_old", 3000, true, 100, 0))
+            .unwrap();
+        set.try_reserve(mk_entry_req("unpinned_new", 3000, false, 500, 0))
+            .unwrap();
         let victims = set.pick_eviction_candidates(3000).unwrap();
         assert_eq!(victims, vec!["unpinned_new".to_string()]);
     }
@@ -806,8 +823,10 @@ mod tests {
     #[test]
     fn pick_eviction_candidates_skips_busy() {
         let set = ResidentSet::new(10_000);
-        set.try_reserve(mk_entry_req("busy_old", 3000, false, 100, 1)).unwrap();
-        set.try_reserve(mk_entry_req("idle_new", 3000, false, 500, 0)).unwrap();
+        set.try_reserve(mk_entry_req("busy_old", 3000, false, 100, 1))
+            .unwrap();
+        set.try_reserve(mk_entry_req("idle_new", 3000, false, 500, 0))
+            .unwrap();
         let victims = set.pick_eviction_candidates(3000).unwrap();
         assert_eq!(victims, vec!["idle_new".to_string()]);
     }
@@ -815,17 +834,22 @@ mod tests {
     #[test]
     fn pick_eviction_candidates_returns_none_when_insufficient() {
         let set = ResidentSet::new(10_000);
-        set.try_reserve(mk_entry_req("pinned", 3000, true, 100, 0)).unwrap();
-        set.try_reserve(mk_entry_req("busy", 3000, false, 200, 1)).unwrap();
+        set.try_reserve(mk_entry_req("pinned", 3000, true, 100, 0))
+            .unwrap();
+        set.try_reserve(mk_entry_req("busy", 3000, false, 200, 1))
+            .unwrap();
         assert!(set.pick_eviction_candidates(3000).is_none());
     }
 
     #[test]
     fn pick_eviction_candidates_accumulates_multiple_victims() {
         let set = ResidentSet::new(10_000);
-        set.try_reserve(mk_entry_req("a", 2000, false, 100, 0)).unwrap();
-        set.try_reserve(mk_entry_req("b", 2000, false, 200, 0)).unwrap();
-        set.try_reserve(mk_entry_req("c", 2000, false, 300, 0)).unwrap();
+        set.try_reserve(mk_entry_req("a", 2000, false, 100, 0))
+            .unwrap();
+        set.try_reserve(mk_entry_req("b", 2000, false, 200, 0))
+            .unwrap();
+        set.try_reserve(mk_entry_req("c", 2000, false, 300, 0))
+            .unwrap();
         // Need 3500 → evict a+b (oldest two), sum=4000.
         let victims = set.pick_eviction_candidates(3500).unwrap();
         assert_eq!(victims.len(), 2);
@@ -867,10 +891,7 @@ mod tests {
 
     use super::{Scheduler, SchedulerError};
 
-    fn mk_ctx<'a>(
-        model_id: &'a str,
-        pinned: bool,
-    ) -> super::ReservationContext<'a> {
+    fn mk_ctx<'a>(model_id: &'a str, pinned: bool) -> super::ReservationContext<'a> {
         super::ReservationContext {
             model_id,
             pinned,
@@ -926,7 +947,9 @@ mod tests {
     fn scheduler_try_reserve_split_succeeds_across_devices() {
         let sched = Scheduler::new(vec![10000, 10000]);
         let per_device = vec![(0, 5000), (1, 5000)];
-        sched.try_reserve_split(&per_device, mk_ctx("big", false)).unwrap();
+        sched
+            .try_reserve_split(&per_device, mk_ctx("big", false))
+            .unwrap();
         assert_eq!(sched.set(0).unwrap().total_reserved_mb(), 5000);
         assert_eq!(sched.set(1).unwrap().total_reserved_mb(), 5000);
     }
@@ -973,7 +996,9 @@ mod tests {
     #[test]
     fn scheduler_release_iterates_gpu_ids() {
         let sched = Scheduler::new(vec![10000, 10000]);
-        sched.try_reserve_split(&[(0, 5000), (1, 5000)], mk_ctx("big", false)).unwrap();
+        sched
+            .try_reserve_split(&[(0, 5000), (1, 5000)], mk_ctx("big", false))
+            .unwrap();
         sched.release("big", &[0, 1]);
         assert_eq!(sched.set(0).unwrap().total_reserved_mb(), 0);
         assert_eq!(sched.set(1).unwrap().total_reserved_mb(), 0);

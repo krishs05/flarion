@@ -89,8 +89,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         crate::metrics::set_vram_budget_on_gpu(gpu_id as u32, budget_mb);
     }
 
-    let load_coordinator: Arc<tokio::sync::Mutex<()>> =
-        Arc::new(tokio::sync::Mutex::new(()));
+    let load_coordinator: Arc<tokio::sync::Mutex<()>> = Arc::new(tokio::sync::Mutex::new(()));
 
     let local_limits = config.server.local_limits();
     let mut registry = BackendRegistry::new();
@@ -597,7 +596,10 @@ mod tests {
         let scheduler = Scheduler::new(vec![]);
         let coord = Arc::new(Mutex::new(()));
         let result = load_backend(&cfg, scheduler, coord).await;
-        assert!(result.is_err(), "expected eager HF load to fail with NotImplemented");
+        assert!(
+            result.is_err(),
+            "expected eager HF load to fail with NotImplemented"
+        );
         let err = result.err().expect("already checked is_err");
         let msg = err.to_string();
         assert!(

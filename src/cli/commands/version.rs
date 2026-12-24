@@ -77,10 +77,18 @@ pub async fn run(args: VersionArgs) -> anyhow::Result<()> {
 }
 
 impl crate::cli::resolve::EndpointArgs for VersionArgs {
-    fn url(&self) -> Option<&str> { self.url.as_deref() }
-    fn api_key(&self) -> Option<&str> { self.api_key.as_deref() }
-    fn endpoint(&self) -> Option<&str> { self.endpoint.as_deref() }
-    fn client_config(&self) -> Option<&std::path::Path> { self.client_config.as_deref() }
+    fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+    fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+    fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
+    }
+    fn client_config(&self) -> Option<&std::path::Path> {
+        self.client_config.as_deref()
+    }
 }
 
 struct ServerInfo {

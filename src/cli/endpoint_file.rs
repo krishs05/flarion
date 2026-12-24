@@ -90,7 +90,10 @@ pub fn interpolate_env(s: &str) -> std::io::Result<String> {
 
 fn run_key_cmd(cmd: &str) -> std::io::Result<String> {
     #[cfg(unix)]
-    let out = std::process::Command::new("sh").arg("-c").arg(cmd).output()?;
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .output()?;
     #[cfg(windows)]
     let out = std::process::Command::new("cmd")
         .args(["/C", cmd])
@@ -124,23 +127,31 @@ mod tests {
             default: Some("home".into()),
             ..Default::default()
         };
-        f.endpoints.insert("home".into(), EndpointEntry {
-            url: "http://127.0.0.1:8080".into(),
-            api_key: None,
-            api_key_cmd: None,
-        });
+        f.endpoints.insert(
+            "home".into(),
+            EndpointEntry {
+                url: "http://127.0.0.1:8080".into(),
+                api_key: None,
+                api_key_cmd: None,
+            },
+        );
         save(tmp.path(), &f).unwrap();
 
         let loaded = load(tmp.path()).unwrap();
         assert_eq!(loaded.default, Some("home".into()));
         assert_eq!(loaded.endpoints.len(), 1);
-        assert_eq!(loaded.endpoints.get("home").unwrap().url, "http://127.0.0.1:8080");
+        assert_eq!(
+            loaded.endpoints.get("home").unwrap().url,
+            "http://127.0.0.1:8080"
+        );
     }
 
     #[test]
     fn interpolate_env_returns_value_of_env_var() {
         // SAFETY: single-threaded test mutating process env; acceptable in unit tests.
-        unsafe { std::env::set_var("FLARION_TEST_KEY_A", "abc123"); }
+        unsafe {
+            std::env::set_var("FLARION_TEST_KEY_A", "abc123");
+        }
         assert_eq!(interpolate_env("${FLARION_TEST_KEY_A}").unwrap(), "abc123");
     }
 
@@ -171,7 +182,9 @@ mod tests {
 
     #[test]
     fn entry_resolve_with_env_var_reference() {
-        unsafe { std::env::set_var("FLARION_TEST_RESOLVE_KEY", "from-env"); }
+        unsafe {
+            std::env::set_var("FLARION_TEST_RESOLVE_KEY", "from-env");
+        }
         let entry = EndpointEntry {
             url: "http://x".into(),
             api_key: Some("${FLARION_TEST_RESOLVE_KEY}".into()),

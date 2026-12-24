@@ -437,10 +437,7 @@ impl InferenceBackend for AnthropicBackend {
                 "{what}: not supported for Anthropic models"
             )))
         };
-        if !matches!(
-            request.response_format,
-            None | Some(ResponseFormat::Text)
-        ) {
+        if !matches!(request.response_format, None | Some(ResponseFormat::Text)) {
             return unsupported("response_format");
         }
         let set = |penalty: Option<f32>| penalty.is_some_and(|p| p != 0.0);

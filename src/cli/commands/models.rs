@@ -62,7 +62,11 @@ pub async fn run(args: ModelsArgs) -> anyhow::Result<()> {
     let client = crate::cli::client::FlarionClient::new(endpoint)?;
 
     match &args.command {
-        ModelsCmd::List { loaded, lazy, pinned } => {
+        ModelsCmd::List {
+            loaded,
+            lazy,
+            pinned,
+        } => {
             let mut models = fetch_or_exit(&client).await;
             if *loaded {
                 models.retain(|m| m.state == "loaded");
@@ -128,12 +132,10 @@ pub async fn run(args: ModelsArgs) -> anyhow::Result<()> {
                 println!("in_flight:  {}", m.in_flight);
             }
         }
-        ModelsCmd::Load { id } => {
-            match client.load_model(id).await {
-                Ok(()) => println!("loaded {id}"),
-                Err(e) => handle_mutation_error(id, "load", e),
-            }
-        }
+        ModelsCmd::Load { id } => match client.load_model(id).await {
+            Ok(()) => println!("loaded {id}"),
+            Err(e) => handle_mutation_error(id, "load", e),
+        },
         ModelsCmd::Unload { id } => {
             if !args.yes
                 && std::io::IsTerminal::is_terminal(&std::io::stdin())
@@ -147,12 +149,10 @@ pub async fn run(args: ModelsArgs) -> anyhow::Result<()> {
                 Err(e) => handle_mutation_error(id, "unload", e),
             }
         }
-        ModelsCmd::Pin { id } => {
-            match client.pin_model(id, true).await {
-                Ok(()) => println!("pinned {id}"),
-                Err(e) => handle_mutation_error(id, "pin", e),
-            }
-        }
+        ModelsCmd::Pin { id } => match client.pin_model(id, true).await {
+            Ok(()) => println!("pinned {id}"),
+            Err(e) => handle_mutation_error(id, "pin", e),
+        },
         ModelsCmd::Unpin { id } => {
             if !args.yes
                 && std::io::IsTerminal::is_terminal(&std::io::stdin())
@@ -249,10 +249,7 @@ mod tests {
             make_model("b", "unloaded", false, false),
             make_model("c", "loaded", false, false),
         ];
-        let result: Vec<_> = models
-            .into_iter()
-            .filter(|m| m.state == "loaded")
-            .collect();
+        let result: Vec<_> = models.into_iter().filter(|m| m.state == "loaded").collect();
         assert_eq!(result.len(), 2);
         assert!(result.iter().all(|m| m.state == "loaded"));
     }
@@ -300,7 +297,10 @@ mod tests {
     #[test]
     fn vram_mb_formats_none_as_dash() {
         let m = make_model("x", "loaded", false, false);
-        let display = m.vram_mb.map(|v| v.to_string()).unwrap_or_else(|| "\u{2014}".into());
+        let display = m
+            .vram_mb
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "\u{2014}".into());
         assert_eq!(display, "\u{2014}");
     }
 
@@ -308,7 +308,10 @@ mod tests {
     fn vram_mb_formats_some_as_number() {
         let mut m = make_model("x", "loaded", false, false);
         m.vram_mb = Some(4096);
-        let display = m.vram_mb.map(|v| v.to_string()).unwrap_or_else(|| "\u{2014}".into());
+        let display = m
+            .vram_mb
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "\u{2014}".into());
         assert_eq!(display, "4096");
     }
 
@@ -318,7 +321,11 @@ mod tests {
         let display = if m.gpus.is_empty() {
             "\u{2014}".into()
         } else {
-            m.gpus.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(",")
+            m.gpus
+                .iter()
+                .map(|g| g.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
         };
         assert_eq!(display, "\u{2014}");
     }
@@ -330,7 +337,11 @@ mod tests {
         let display = if m.gpus.is_empty() {
             "\u{2014}".into()
         } else {
-            m.gpus.iter().map(|g| g.to_string()).collect::<Vec<_>>().join(",")
+            m.gpus
+                .iter()
+                .map(|g| g.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
         };
         assert_eq!(display, "0,1,3");
     }

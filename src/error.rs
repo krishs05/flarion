@@ -61,7 +61,7 @@ pub fn is_retryable(err: &EngineError) -> bool {
             | EngineError::Network(_)
             | EngineError::UpstreamServerError { .. }
             | EngineError::RateLimited { .. }
-            | EngineError::ModelUnavailable(_)  // new in 2G — eviction makes retry meaningful
+            | EngineError::ModelUnavailable(_) // new in 2G — eviction makes retry meaningful
     )
     // BackendPoisoned / BackendDraining / BackendBusy: not retryable by clients
     // (BackendBusy is an internal eviction-driver signal that should not leak).
@@ -204,8 +204,15 @@ impl IntoResponse for ApiError {
                 "internal_error",
                 None,
             ),
-            ApiError::BadGateway(_) => (StatusCode::BAD_GATEWAY, "server_error", "upstream_error", None),
-            ApiError::ServiceUnavailable { retry_after_secs, .. } => (
+            ApiError::BadGateway(_) => (
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                "upstream_error",
+                None,
+            ),
+            ApiError::ServiceUnavailable {
+                retry_after_secs, ..
+            } => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "server_error",
                 "service_unavailable",
@@ -459,7 +466,11 @@ mod tests {
     async fn test_backend_poisoned_has_no_retry_after_header() {
         let api_err: ApiError = EngineError::BackendPoisoned.into();
         let resp = api_err.into_response();
-        assert!(resp.headers().get(axum::http::header::RETRY_AFTER).is_none());
+        assert!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none()
+        );
     }
 
     #[test]

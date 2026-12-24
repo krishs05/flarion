@@ -270,9 +270,11 @@ pub(super) fn render_with_tools(
             value
         })
         .collect();
-    template
-        .render(messages, tools)
-        .or_else(|e| refuse(format!("the model's chat template rejected this request: {e}")))
+    template.render(messages, tools).or_else(|e| {
+        refuse(format!(
+            "the model's chat template rejected this request: {e}"
+        ))
+    })
 }
 
 /// How one loaded model formats conversations.
@@ -304,7 +306,9 @@ impl PromptFormatter {
         let gemma_turns = source.contains("<start_of_turn>");
         // Some models ship a separate template for tools.
         let tools = match model.chat_template(Some("tool_use")).map(|t| t.to_string()) {
-            Ok(Ok(special)) => ToolTemplate::compile(&special, text(vocab.bos()), text(vocab.eos())),
+            Ok(Ok(special)) => {
+                ToolTemplate::compile(&special, text(vocab.bos()), text(vocab.eos()))
+            }
             _ => ToolTemplate::compile(&source, text(vocab.bos()), text(vocab.eos())),
         };
         let jinja = JinjaTemplate::compile(source, text(vocab.bos()), text(vocab.eos()))
@@ -400,7 +404,11 @@ fn ensure_bos(tokens: &mut Vec<LlamaToken>, bos: LlamaToken) {
 fn format_gemma_turns(messages: &[ChatMessage]) -> String {
     let mut prompt = String::new();
     for m in messages {
-        let role = if m.role == "assistant" { "model" } else { "user" };
+        let role = if m.role == "assistant" {
+            "model"
+        } else {
+            "user"
+        };
         prompt.push_str(&format!(
             "<start_of_turn>{role}\n{}<end_of_turn>\n",
             m.content

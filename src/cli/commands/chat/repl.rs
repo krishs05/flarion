@@ -1,8 +1,8 @@
 //! Interactive chat REPL with arrow-key history, slash commands,
 //! streaming responses, and mid-stream Ctrl-C cancel.
 
-use rustyline::error::ReadlineError;
 use rustyline::DefaultEditor;
+use rustyline::error::ReadlineError;
 
 pub async fn run(args: super::ChatArgs) -> anyhow::Result<()> {
     let endpoint = crate::cli::resolve::resolve_from_args(&args)?;
@@ -38,10 +38,15 @@ pub async fn run(args: super::ChatArgs) -> anyhow::Result<()> {
         let line = match rl.readline(&prompt) {
             Ok(l) => l,
             Err(ReadlineError::Interrupted) | Err(ReadlineError::Eof) => break,
-            Err(e) => { eprintln!("read error: {e}"); break; }
+            Err(e) => {
+                eprintln!("read error: {e}");
+                break;
+            }
         };
         let trimmed = line.trim();
-        if trimmed.is_empty() { continue; }
+        if trimmed.is_empty() {
+            continue;
+        }
         let _ = rl.add_history_entry(trimmed);
 
         if let Some(rest) = trimmed.strip_prefix('/') {
@@ -72,7 +77,9 @@ pub async fn run(args: super::ChatArgs) -> anyhow::Result<()> {
                         println!("usage: /model <id>");
                     }
                 }
-                Some(other) => { println!("unknown command: /{other} (try /help)"); }
+                Some(other) => {
+                    println!("unknown command: /{other} (try /help)");
+                }
                 None => {}
             }
             continue;

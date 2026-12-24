@@ -915,7 +915,10 @@ mod tests {
             routed_stream.chat_completion_stream(req(true), tx),
         )
         .await;
-        assert!(timed_out.is_err(), "expected stream future to be dropped on timeout");
+        assert!(
+            timed_out.is_err(),
+            "expected stream future to be dropped on timeout"
+        );
         assert_eq!(routed_stream.in_flight_count("s"), 0);
     }
 }

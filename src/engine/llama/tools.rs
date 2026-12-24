@@ -585,7 +585,8 @@ mod tests {
     #[test]
     fn tagged_calls() {
         let paris = r#"{"city": "Paris"}"#;
-        let one = format!("<tool_call>\n{{\"name\": \"weather\", \"arguments\": {paris}}}\n</tool_call>");
+        let one =
+            format!("<tool_call>\n{{\"name\": \"weather\", \"arguments\": {paris}}}\n</tool_call>");
         check(&one, &[call("weather", paris)]);
         check(
             &format!("<think>é</think>\n\n{one}\n{one}\n"),
@@ -595,7 +596,10 @@ mod tests {
                 call("weather", paris),
             ],
         );
-        check(&format!("{one} done"), &[call("weather", paris), text("done")]);
+        check(
+            &format!("{one} done"),
+            &[call("weather", paris), text("done")],
+        );
         // No closing tag, tags inside a string, no arguments, unknown name.
         check(
             r#"<tool_call>{"name":"weather","arguments":{"city":"</tool_call>}"}}"#,
@@ -675,7 +679,9 @@ mod tests {
     #[test]
     fn long_arguments_are_parsed_across_many_chunks() {
         let body = "x{y}".repeat(20_000);
-        let input = format!(r#"<tool_call>{{"name":"weather","arguments":{{"city":"{body}"}}}}</tool_call>"#);
+        let input = format!(
+            r#"<tool_call>{{"name":"weather","arguments":{{"city":"{body}"}}}}</tool_call>"#
+        );
         let parts: Vec<&str> = input
             .as_bytes()
             .chunks(1000)
@@ -722,7 +728,10 @@ mod tests {
         }
         let named = json!({"type": "function", "function": {"name": "now"}});
         let named = grammar(json!({"tool_choice": named})).unwrap();
-        assert!(named.contains("now") && !named.contains("weather"), "{named}");
+        assert!(
+            named.contains("now") && !named.contains("weather"),
+            "{named}"
+        );
 
         // A JSON reply format leaves room for calls.
         assert!(grammar(json!({})).is_none());
@@ -731,7 +740,10 @@ mod tests {
             "definitions": {"r": {"type": "object", "properties": {"mood": {"type": "string"}}}},
         }}});
         let mixed = grammar(json!({"response_format": format})).unwrap();
-        assert!(mixed.contains("weather") && mixed.contains("mood"), "{mixed}");
+        assert!(
+            mixed.contains("weather") && mixed.contains("mood"),
+            "{mixed}"
+        );
     }
 
     #[test]
@@ -760,7 +772,12 @@ mod tests {
         assert_eq!(message["content"], Value::Null);
         assert_eq!(message["tool_calls"][0]["type"], "function");
         assert_eq!(message["tool_calls"][0]["function"]["arguments"], "{}");
-        assert!(message["tool_calls"][0]["id"].as_str().unwrap().starts_with("call_"));
+        assert!(
+            message["tool_calls"][0]["id"]
+                .as_str()
+                .unwrap()
+                .starts_with("call_")
+        );
 
         let out = parse_response(parser(), reply(&format!("{tagged} and"), "length"));
         assert_eq!(out.choices[0].finish_reason, "length");

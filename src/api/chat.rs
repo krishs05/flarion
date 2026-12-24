@@ -34,7 +34,11 @@ struct InFlightGuard {
 impl InFlightGuard {
     fn new(admin: Arc<crate::admin::state::AdminState>, model_id: String) -> Self {
         admin.tracker.in_flight_inc(&model_id);
-        Self { admin, model_id, armed: true }
+        Self {
+            admin,
+            model_id,
+            armed: true,
+        }
     }
 }
 
@@ -64,7 +68,9 @@ impl InFlightStreamGuard {
     /// counter, emits `Completed`, or `Failed` when there is an `err_reason`.
     async fn finalize(mut self, usage: Option<&Usage>, err_reason: Option<String>) {
         self.armed = false;
-        let Some(admin) = self.admin.take() else { return };
+        let Some(admin) = self.admin.take() else {
+            return;
+        };
         admin.tracker.in_flight_dec(&self.model_id);
         let duration_ms = self.started.elapsed().as_millis() as u64;
         let event = match err_reason {
@@ -103,7 +109,9 @@ impl Drop for InFlightStreamGuard {
             return;
         }
         count_stream("canceled");
-        let Some(admin) = self.admin.take() else { return };
+        let Some(admin) = self.admin.take() else {
+            return;
+        };
         admin.tracker.in_flight_dec(&self.model_id);
         let event = crate::admin::types::RequestEvent::Canceled {
             id: std::mem::take(&mut self.req_id),
@@ -199,12 +207,15 @@ pub async fn chat_completions(
             admin.tracker.in_flight_inc(&model_id);
         }
         if let Some(admin) = admin.as_ref() {
-            admin.tracker.record(crate::admin::types::RequestEvent::Started {
-                id: req_id.clone(),
-                ts: chrono::Utc::now().to_rfc3339(),
-                route: None,
-                backend: model_id.clone(),
-            }).await;
+            admin
+                .tracker
+                .record(crate::admin::types::RequestEvent::Started {
+                    id: req_id.clone(),
+                    ts: chrono::Utc::now().to_rfc3339(),
+                    route: None,
+                    backend: model_id.clone(),
+                })
+                .await;
         }
 
         let guard = InFlightStreamGuard {
@@ -291,7 +302,11 @@ pub async fn chat_completions(
             }
 
             let usage = usage_chunk.as_ref().and_then(|c| c.usage.as_ref());
-            count_stream(if err.is_some() { "server_error" } else { "success" });
+            count_stream(if err.is_some() {
+                "server_error"
+            } else {
+                "success"
+            });
             // route/backend labels aren't known when streaming, so use a
             // coarse "streaming" label for the token histograms.
             metrics::histogram!(
@@ -337,15 +352,20 @@ pub async fn chat_completions(
             .into_response())
     } else {
         // Non-streaming: full instrumentation with InFlightGuard + lifecycle events.
-        let guard = admin.as_ref().map(|a| InFlightGuard::new(a.clone(), model_id.clone()));
+        let guard = admin
+            .as_ref()
+            .map(|a| InFlightGuard::new(a.clone(), model_id.clone()));
 
         if let Some(admin) = admin.as_ref() {
-            admin.tracker.record(crate::admin::types::RequestEvent::Started {
-                id: req_id.clone(),
-                ts: chrono::Utc::now().to_rfc3339(),
-                route: None,
-                backend: model_id.clone(),
-            }).await;
+            admin
+                .tracker
+                .record(crate::admin::types::RequestEvent::Started {
+                    id: req_id.clone(),
+                    ts: chrono::Utc::now().to_rfc3339(),
+                    route: None,
+                    backend: model_id.clone(),
+                })
+                .await;
         }
 
         let (result, trace) = with_trace(async move {
@@ -521,9 +541,8 @@ impl FastSseChunkEncoder {
         chunk: &ChatCompletionChunk,
         choice_index: u32,
     ) -> Result<(), serde_json::Error> {
-        let mut p = Vec::with_capacity(
-            64 + chunk.id.len() + chunk.object.len() + chunk.model.len(),
-        );
+        let mut p =
+            Vec::with_capacity(64 + chunk.id.len() + chunk.object.len() + chunk.model.len());
         p.extend_from_slice(br#"{"id":"#);
         serde_json::to_writer(&mut p, &chunk.id)?;
         p.extend_from_slice(br#","object":"#);
@@ -579,7 +598,8 @@ impl FastSseChunkEncoder {
         out.extend_from_slice(&self.prefix);
         serde_json::to_writer(&mut out, content)?;
         out.extend_from_slice(SSE_FAST_SUFFIX);
-        Ok(String::from_utf8(out).expect("JSON output from ASCII literals and serde_json is valid UTF-8"))
+        Ok(String::from_utf8(out)
+            .expect("JSON output from ASCII literals and serde_json is valid UTF-8"))
     }
 }
 
@@ -595,7 +615,11 @@ mod admin_emission_tests {
     fn mk_request(model: &str, stream: bool) -> ChatCompletionRequest {
         ChatCompletionRequest {
             model: model.into(),
-            messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), ..Default::default() }],
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+                ..Default::default()
+            }],
             stream,
             temperature: 0.7,
             top_p: 0.9,
@@ -615,7 +639,13 @@ mod admin_emission_tests {
         let mut reg = BackendRegistry::new();
         reg.insert("m".into(), Arc::new(MockBackend::succeeding("m", "hello")));
         let registry = Arc::new(reg);
-        let admin = Arc::new(AdminState::new(registry.clone(), Vec::new(), Arc::new(crate::config::FlarionConfig::default()), "127.0.0.1:0".into(), 100));
+        let admin = Arc::new(AdminState::new(
+            registry.clone(),
+            Vec::new(),
+            Arc::new(crate::config::FlarionConfig::default()),
+            "127.0.0.1:0".into(),
+            100,
+        ));
 
         let state = crate::server::ApiState {
             registry: registry.clone(),
@@ -625,12 +655,25 @@ mod admin_emission_tests {
             State(state),
             HeaderMap::new(),
             ApiJson(mk_request("m", false)),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
 
         let events = admin.tracker.tail(10).await;
-        assert_eq!(events.len(), 2, "expected Started + Completed, got {} events", events.len());
-        assert!(matches!(events[0], crate::admin::types::RequestEvent::Started { .. }));
-        assert!(matches!(events[1], crate::admin::types::RequestEvent::Completed { .. }));
+        assert_eq!(
+            events.len(),
+            2,
+            "expected Started + Completed, got {} events",
+            events.len()
+        );
+        assert!(matches!(
+            events[0],
+            crate::admin::types::RequestEvent::Started { .. }
+        ));
+        assert!(matches!(
+            events[1],
+            crate::admin::types::RequestEvent::Completed { .. }
+        ));
         assert_eq!(admin.tracker.in_flight("m"), 0, "counter must be balanced");
     }
 
@@ -639,12 +682,17 @@ mod admin_emission_tests {
         let mut reg = BackendRegistry::new();
         reg.insert("m".into(), Arc::new(MockBackend::succeeding("m", "hello")));
         let registry = Arc::new(reg);
-        let state = crate::server::ApiState { registry, admin: None };
+        let state = crate::server::ApiState {
+            registry,
+            admin: None,
+        };
         let _resp = chat_completions(
             State(state),
             HeaderMap::new(),
             ApiJson(mk_request("m", false)),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         // No panic, handler returns Ok — assertion is behavioral absence of effects.
     }
 
@@ -653,12 +701,21 @@ mod admin_emission_tests {
         use http_body_util::BodyExt;
 
         let mut reg = BackendRegistry::new();
-        reg.insert("m".into(), Arc::new(MockBackend::streaming_chunks(
-            "m",
-            vec!["hel".into(), "lo".into()],
-        )));
+        reg.insert(
+            "m".into(),
+            Arc::new(MockBackend::streaming_chunks(
+                "m",
+                vec!["hel".into(), "lo".into()],
+            )),
+        );
         let registry = Arc::new(reg);
-        let admin = Arc::new(AdminState::new(registry.clone(), Vec::new(), Arc::new(crate::config::FlarionConfig::default()), "127.0.0.1:0".into(), 100));
+        let admin = Arc::new(AdminState::new(
+            registry.clone(),
+            Vec::new(),
+            Arc::new(crate::config::FlarionConfig::default()),
+            "127.0.0.1:0".into(),
+            100,
+        ));
 
         let state = crate::server::ApiState {
             registry: registry.clone(),
@@ -668,7 +725,9 @@ mod admin_emission_tests {
             State(state),
             HeaderMap::new(),
             ApiJson(mk_request("m", true)),
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
 
         // Drain the SSE body so done_stream runs to completion.
         let mut body = resp.into_body();
@@ -678,13 +737,30 @@ mod admin_emission_tests {
 
         // finalize runs inside done_stream, which the drain above awaited.
         let events = admin.tracker.tail(10).await;
-        assert!(events.len() >= 2, "expected at least Started + Completed, got: {events:?}");
-        assert!(matches!(events.first(), Some(crate::admin::types::RequestEvent::Started { .. })),
-            "first event: {:?}", events.first());
-        assert!(matches!(events.last(), Some(crate::admin::types::RequestEvent::Completed {
-                prompt_tokens: 1, completion_tokens: 1, ..
-            })),
-            "last event: {:?}", events.last());
+        assert!(
+            events.len() >= 2,
+            "expected at least Started + Completed, got: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.first(),
+                Some(crate::admin::types::RequestEvent::Started { .. })
+            ),
+            "first event: {:?}",
+            events.first()
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(crate::admin::types::RequestEvent::Completed {
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    ..
+                })
+            ),
+            "last event: {:?}",
+            events.last()
+        );
         assert_eq!(admin.tracker.in_flight("m"), 0, "counter must be balanced");
     }
 }
@@ -730,7 +806,13 @@ mod fast_sse_encoder_tests {
     use super::*;
     use crate::api::types::{ChatCompletionChunkChoice, ChatDelta};
 
-    fn content_chunk(id: &str, model: &str, created: i64, index: u32, content: &str) -> ChatCompletionChunk {
+    fn content_chunk(
+        id: &str,
+        model: &str,
+        created: i64,
+        index: u32,
+        content: &str,
+    ) -> ChatCompletionChunk {
         ChatCompletionChunk {
             id: id.into(),
             object: "chat.completion.chunk".into(),
@@ -813,7 +895,11 @@ mod fast_sse_encoder_tests {
                 model: "m".into(),
                 choices: vec![ChatCompletionChunkChoice {
                     index: 0,
-                    delta: ChatDelta { role: Some("assistant".into()), content: None, ..Default::default() },
+                    delta: ChatDelta {
+                        role: Some("assistant".into()),
+                        content: None,
+                        ..Default::default()
+                    },
                     finish_reason: None,
                 }],
                 usage: None,
@@ -826,7 +912,11 @@ mod fast_sse_encoder_tests {
                 model: "m".into(),
                 choices: vec![ChatCompletionChunkChoice {
                     index: 0,
-                    delta: ChatDelta { role: Some("assistant".into()), content: Some("hi".into()), ..Default::default() },
+                    delta: ChatDelta {
+                        role: Some("assistant".into()),
+                        content: Some("hi".into()),
+                        ..Default::default()
+                    },
                     finish_reason: None,
                 }],
                 usage: None,
@@ -839,7 +929,11 @@ mod fast_sse_encoder_tests {
                 model: "m".into(),
                 choices: vec![ChatCompletionChunkChoice {
                     index: 0,
-                    delta: ChatDelta { role: None, content: None, ..Default::default() },
+                    delta: ChatDelta {
+                        role: None,
+                        content: None,
+                        ..Default::default()
+                    },
                     finish_reason: Some("stop".into()),
                 }],
                 usage: None,
@@ -853,12 +947,20 @@ mod fast_sse_encoder_tests {
                 choices: vec![
                     ChatCompletionChunkChoice {
                         index: 0,
-                        delta: ChatDelta { role: None, content: Some("a".into()), ..Default::default() },
+                        delta: ChatDelta {
+                            role: None,
+                            content: Some("a".into()),
+                            ..Default::default()
+                        },
                         finish_reason: None,
                     },
                     ChatCompletionChunkChoice {
                         index: 1,
-                        delta: ChatDelta { role: None, content: Some("b".into()), ..Default::default() },
+                        delta: ChatDelta {
+                            role: None,
+                            content: Some("b".into()),
+                            ..Default::default()
+                        },
                         finish_reason: None,
                     },
                 ],

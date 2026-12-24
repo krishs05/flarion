@@ -20,7 +20,8 @@ fn e2e_serve_and_status_roundtrip() {
 host = "127.0.0.1"
 port = 18081
 "#,
-    ).unwrap();
+    )
+    .unwrap();
 
     let bin = env!("CARGO_BIN_EXE_flarion");
 
@@ -51,7 +52,10 @@ port = 18081
         String::from_utf8_lossy(&out.stderr)
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
-    assert!(v.pointer("/server/version").is_some(), "missing /server/version: {v}");
+    assert!(
+        v.pointer("/server/version").is_some(),
+        "missing /server/version: {v}"
+    );
     assert!(v.pointer("/gpus").is_some(), "missing /gpus");
     assert!(v.pointer("/models").is_some(), "missing /models");
 }

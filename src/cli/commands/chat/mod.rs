@@ -33,17 +33,29 @@ pub struct ChatArgs {
     #[arg(long, conflicts_with = "stream")]
     pub no_stream: bool,
 
-    #[arg(long)] pub url: Option<String>,
-    #[arg(long)] pub api_key: Option<String>,
-    #[arg(long)] pub endpoint: Option<String>,
-    #[arg(long)] pub client_config: Option<PathBuf>,
+    #[arg(long)]
+    pub url: Option<String>,
+    #[arg(long)]
+    pub api_key: Option<String>,
+    #[arg(long)]
+    pub endpoint: Option<String>,
+    #[arg(long)]
+    pub client_config: Option<PathBuf>,
 }
 
 impl crate::cli::resolve::EndpointArgs for ChatArgs {
-    fn url(&self) -> Option<&str> { self.url.as_deref() }
-    fn api_key(&self) -> Option<&str> { self.api_key.as_deref() }
-    fn endpoint(&self) -> Option<&str> { self.endpoint.as_deref() }
-    fn client_config(&self) -> Option<&std::path::Path> { self.client_config.as_deref() }
+    fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+    fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+    fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
+    }
+    fn client_config(&self) -> Option<&std::path::Path> {
+        self.client_config.as_deref()
+    }
 }
 
 pub async fn run(args: ChatArgs) -> anyhow::Result<()> {
@@ -60,7 +72,9 @@ pub async fn run(args: ChatArgs) -> anyhow::Result<()> {
         }
         Some(p) => p.to_string(),
         None => {
-            eprintln!("flarion: no prompt provided (positional arg or '-' for stdin required; use --repl for interactive mode)");
+            eprintln!(
+                "flarion: no prompt provided (positional arg or '-' for stdin required; use --repl for interactive mode)"
+            );
             std::process::exit(2);
         }
     };
@@ -120,15 +134,21 @@ pub async fn run(args: ChatArgs) -> anyhow::Result<()> {
         let resp = match client.chat_nonstream(req).await {
             Ok(r) => r,
             Err(crate::cli::error::ClientError::Unreachable { url, .. }) => {
-                eprintln!("flarion: can't reach {url}"); std::process::exit(3);
+                eprintln!("flarion: can't reach {url}");
+                std::process::exit(3);
             }
             Err(crate::cli::error::ClientError::Unauthorized) => {
-                eprintln!("flarion: unauthorized"); std::process::exit(2);
+                eprintln!("flarion: unauthorized");
+                std::process::exit(2);
             }
             Err(crate::cli::error::ClientError::NotFound { .. }) => {
-                eprintln!("flarion: model not found"); std::process::exit(4);
+                eprintln!("flarion: model not found");
+                std::process::exit(4);
             }
-            Err(e) => { eprintln!("flarion: {e}"); std::process::exit(1); }
+            Err(e) => {
+                eprintln!("flarion: {e}");
+                std::process::exit(1);
+            }
         };
         for choice in &resp.choices {
             print!("{}", choice.message.content);

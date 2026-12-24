@@ -116,17 +116,15 @@ pub async fn run(args: ConfigArgs) -> anyhow::Result<()> {
                 }
             }
         }
-        ConfigCmd::Validate { config } => {
-            match crate::config::FlarionConfig::load(config) {
-                Ok(_) => {
-                    println!("✓ {} is valid", config.display());
-                }
-                Err(e) => {
-                    eprintln!("✗ {}: {e}", config.display());
-                    std::process::exit(1);
-                }
+        ConfigCmd::Validate { config } => match crate::config::FlarionConfig::load(config) {
+            Ok(_) => {
+                println!("✓ {} is valid", config.display());
             }
-        }
+            Err(e) => {
+                eprintln!("✗ {}: {e}", config.display());
+                std::process::exit(1);
+            }
+        },
     }
     Ok(())
 }
@@ -189,8 +187,7 @@ mod tests {
             cmd: ConfigCmd,
         }
 
-        let parsed =
-            Cli::try_parse_from(["flarion", "validate", "-c", "my.toml"]).unwrap();
+        let parsed = Cli::try_parse_from(["flarion", "validate", "-c", "my.toml"]).unwrap();
         match parsed.cmd {
             ConfigCmd::Validate { config } => {
                 assert_eq!(config.to_str().unwrap(), "my.toml");

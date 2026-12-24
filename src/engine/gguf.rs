@@ -564,10 +564,7 @@ pub(crate) mod tests {
     fn zero_context_uses_training_context() {
         let mut p = plan();
         p.context_size = 0;
-        assert_eq!(
-            parse(tiny()).footprint(&p).unwrap().kv,
-            2 * 1000 * 64 * 2
-        );
+        assert_eq!(parse(tiny()).footprint(&p).unwrap().kv, 2 * 1000 * 64 * 2);
     }
 
     #[test]
@@ -653,7 +650,11 @@ pub(crate) mod tests {
             p,
             [1, 2, 3].map(|i| PathBuf::from(format!("/m/big-0000{i}-of-00003.gguf")))
         );
-        for single in ["/m/big.gguf", "/m/a-1-of-2.gguf", "/m/x-00001-of-99999.gguf"] {
+        for single in [
+            "/m/big.gguf",
+            "/m/a-1-of-2.gguf",
+            "/m/x-00001-of-99999.gguf",
+        ] {
             assert_eq!(shard_paths(Path::new(single)), [PathBuf::from(single)]);
         }
     }
@@ -673,7 +674,12 @@ pub(crate) mod tests {
             let (bytes, len) = b.build();
             let path = dir.path().join(format!("m-0000{}-of-00002.gguf", i + 1));
             std::fs::write(&path, bytes).unwrap();
-            File::options().write(true).open(&path).unwrap().set_len(len).unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(len)
+                .unwrap();
         }
         let g = GgufSummary::read(&dir.path().join("m-00001-of-00002.gguf")).unwrap();
         assert_eq!(g.footprint(&plan()).unwrap().weights, 160);

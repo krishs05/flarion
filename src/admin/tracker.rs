@@ -176,8 +176,14 @@ mod tests {
         t.record(started("c")).await;
         let out = t.tail(2).await;
         assert_eq!(out.len(), 2);
-        match &out[0] { RequestEvent::Started { id, .. } => assert_eq!(id, "b"), _ => panic!() }
-        match &out[1] { RequestEvent::Started { id, .. } => assert_eq!(id, "c"), _ => panic!() }
+        match &out[0] {
+            RequestEvent::Started { id, .. } => assert_eq!(id, "b"),
+            _ => panic!(),
+        }
+        match &out[1] {
+            RequestEvent::Started { id, .. } => assert_eq!(id, "c"),
+            _ => panic!(),
+        }
     }
 
     #[tokio::test]
@@ -188,8 +194,14 @@ mod tests {
         t.record(started("c")).await;
         let out = t.tail(10).await;
         assert_eq!(out.len(), 2);
-        match &out[0] { RequestEvent::Started { id, .. } => assert_eq!(id, "b"), _ => panic!() }
-        match &out[1] { RequestEvent::Started { id, .. } => assert_eq!(id, "c"), _ => panic!() }
+        match &out[0] {
+            RequestEvent::Started { id, .. } => assert_eq!(id, "b"),
+            _ => panic!(),
+        }
+        match &out[1] {
+            RequestEvent::Started { id, .. } => assert_eq!(id, "c"),
+            _ => panic!(),
+        }
     }
 
     #[tokio::test]
@@ -198,8 +210,13 @@ mod tests {
         let mut rx = t.subscribe();
         t.record(started("x")).await;
         let got = tokio::time::timeout(std::time::Duration::from_millis(100), rx.recv())
-            .await.expect("timed out").expect("recv");
-        match got { RequestEvent::Started { id, .. } => assert_eq!(id, "x"), _ => panic!() }
+            .await
+            .expect("timed out")
+            .expect("recv");
+        match got {
+            RequestEvent::Started { id, .. } => assert_eq!(id, "x"),
+            _ => panic!(),
+        }
     }
 
     #[test]
@@ -233,22 +250,36 @@ mod tests {
         let t = RequestTracker::new(10);
         // Recent Completed — counts
         t.record(crate::admin::types::RequestEvent::Completed {
-            id: "a".into(), ts: chrono::Utc::now().to_rfc3339(),
-            route: None, matched_rule: None, backend: "m".into(),
-            fallback_count: 0, status: "ok".into(),
-            ttft_ms: Some(100), duration_ms: 200,
-            prompt_tokens: 0, completion_tokens: 0,
-        }).await;
+            id: "a".into(),
+            ts: chrono::Utc::now().to_rfc3339(),
+            route: None,
+            matched_rule: None,
+            backend: "m".into(),
+            fallback_count: 0,
+            status: "ok".into(),
+            ttft_ms: Some(100),
+            duration_ms: 200,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        })
+        .await;
         // Recent Failed — counts as both request and error
         t.record(crate::admin::types::RequestEvent::Failed {
-            id: "b".into(), ts: chrono::Utc::now().to_rfc3339(),
-            backend: "m".into(), reason: "x".into(), duration_ms: 50,
-        }).await;
+            id: "b".into(),
+            ts: chrono::Utc::now().to_rfc3339(),
+            backend: "m".into(),
+            reason: "x".into(),
+            duration_ms: 50,
+        })
+        .await;
         // Started — does NOT count toward requests_last_60s (only terminal events count)
         t.record(crate::admin::types::RequestEvent::Started {
-            id: "c".into(), ts: chrono::Utc::now().to_rfc3339(),
-            route: None, backend: "m".into(),
-        }).await;
+            id: "c".into(),
+            ts: chrono::Utc::now().to_rfc3339(),
+            route: None,
+            backend: "m".into(),
+        })
+        .await;
         let r = t.recent_rollup().await;
         assert_eq!(r.requests_last_60s, 2);
         assert_eq!(r.errors_last_60s, 1);
@@ -274,7 +305,8 @@ mod tests {
             duration_ms: 10_000,
             prompt_tokens: 0,
             completion_tokens: 0,
-        }).await;
+        })
+        .await;
         // Stale Failed (>60s) — must NOT count.
         t.record(RequestEvent::Failed {
             id: "old_err".into(),
@@ -282,7 +314,8 @@ mod tests {
             backend: "m".into(),
             reason: "timeout".into(),
             duration_ms: 1000,
-        }).await;
+        })
+        .await;
         // Unparseable timestamp — must NOT count or skew ttft percentiles.
         t.record(RequestEvent::Completed {
             id: "bad_ts".into(),
@@ -296,14 +329,16 @@ mod tests {
             duration_ms: 10,
             prompt_tokens: 0,
             completion_tokens: 0,
-        }).await;
+        })
+        .await;
         // Canceled within window — non-terminal for rollup.
         t.record(RequestEvent::Canceled {
             id: "cancel".into(),
             ts: fresh_ts.clone(),
             backend: "m".into(),
             duration_ms: 20,
-        }).await;
+        })
+        .await;
         // Fresh Completed events with known TTFTs.
         for (id, ttft) in [("c1", 10u64), ("c2", 20), ("c3", 30), ("c4", 40)] {
             t.record(RequestEvent::Completed {
@@ -318,7 +353,8 @@ mod tests {
                 duration_ms: 100,
                 prompt_tokens: 0,
                 completion_tokens: 0,
-            }).await;
+            })
+            .await;
         }
         // Fresh Completed without ttft_ms — counts toward requests only.
         t.record(RequestEvent::Completed {
@@ -333,7 +369,8 @@ mod tests {
             duration_ms: 50,
             prompt_tokens: 0,
             completion_tokens: 0,
-        }).await;
+        })
+        .await;
 
         let r = t.recent_rollup().await;
         assert_eq!(r.requests_last_60s, 5);

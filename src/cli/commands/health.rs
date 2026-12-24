@@ -16,10 +16,18 @@ pub struct HealthArgs {
 }
 
 impl crate::cli::resolve::EndpointArgs for HealthArgs {
-    fn url(&self) -> Option<&str> { self.url.as_deref() }
-    fn api_key(&self) -> Option<&str> { self.api_key.as_deref() }
-    fn endpoint(&self) -> Option<&str> { self.endpoint.as_deref() }
-    fn client_config(&self) -> Option<&std::path::Path> { self.client_config.as_deref() }
+    fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+    fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+    fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
+    }
+    fn client_config(&self) -> Option<&std::path::Path> {
+        self.client_config.as_deref()
+    }
 }
 
 pub async fn run(args: HealthArgs) -> anyhow::Result<()> {
@@ -40,9 +48,7 @@ pub async fn run(args: HealthArgs) -> anyhow::Result<()> {
             } else {
                 println!(
                     "OK  status={}  ({}ms)",
-                    v.get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("?"),
+                    v.get("status").and_then(|v| v.as_str()).unwrap_or("?"),
                     latency_ms
                 );
             }
@@ -58,4 +64,3 @@ pub async fn run(args: HealthArgs) -> anyhow::Result<()> {
         }
     }
 }
-

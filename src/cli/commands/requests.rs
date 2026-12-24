@@ -103,10 +103,7 @@ fn print_event(ev: &crate::admin::types::RequestEvent, json: bool) -> anyhow::Re
     } else {
         match ev {
             crate::admin::types::RequestEvent::Started {
-                id,
-                ts,
-                backend,
-                ..
+                id, ts, backend, ..
             } => {
                 println!("{ts}  started    {:<32}  backend={backend}", id);
             }

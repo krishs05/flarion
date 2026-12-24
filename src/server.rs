@@ -112,8 +112,14 @@ pub fn create_router(
     metrics_cfg: &MetricsConfig,
     metrics_handle: Option<Arc<PrometheusHandle>>,
 ) -> Router {
-    let state = ApiState { registry, admin: None };
-    apply_shared_layers(api_sub_router(state, metrics_cfg, metrics_handle), server_cfg)
+    let state = ApiState {
+        registry,
+        admin: None,
+    };
+    apply_shared_layers(
+        api_sub_router(state, metrics_cfg, metrics_handle),
+        server_cfg,
+    )
 }
 
 pub fn create_router_with_admin(
@@ -123,11 +129,13 @@ pub fn create_router_with_admin(
     metrics_cfg: &MetricsConfig,
     metrics_handle: Option<Arc<PrometheusHandle>>,
 ) -> Router {
-    let state = ApiState { registry, admin: Some(admin_state.clone()) };
+    let state = ApiState {
+        registry,
+        admin: Some(admin_state.clone()),
+    };
     // Merge the admin router into the already-state-resolved API sub-router,
     // producing a single `Router<()>` before shared middleware is applied.
-    let app = api_sub_router(state, metrics_cfg, metrics_handle)
-        .merge(admin_router(admin_state));
+    let app = api_sub_router(state, metrics_cfg, metrics_handle).merge(admin_router(admin_state));
 
     apply_shared_layers(app, server_cfg)
 }

@@ -8,8 +8,8 @@
 /// Load the CPU (and GPU) backend modules that sit next to the executable.
 #[cfg(feature = "cpu-dispatch")]
 pub(super) fn load_backends() -> Result<(), String> {
-    use llama_cpp_2::llama_backend::{load_backends, load_backends_from_path};
     use llama_cpp_2::list_llama_ggml_backend_devices as devices;
+    use llama_cpp_2::llama_backend::{load_backends, load_backends_from_path};
 
     let exe = std::env::current_exe().map_err(|e| format!("cannot locate executable: {e}"))?;
     // Test binaries live one level below the modules, in `deps/`.

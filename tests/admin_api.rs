@@ -1,7 +1,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
-use tower::ServiceExt;
 use std::sync::Arc;
+use tower::ServiceExt;
 
 use flarion::admin::state::AdminState;
 use flarion::config::{MetricsConfig, ServerConfig};
@@ -117,9 +117,15 @@ async fn admin_status_returns_shape_with_empty_registry() {
         &MetricsConfig::default(),
         None,
     );
-    let resp = app.oneshot(
-        Request::builder().uri("/v1/admin/status").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
     let s: flarion::admin::types::Status = serde_json::from_slice(&body).unwrap();
@@ -141,14 +147,22 @@ async fn admin_gpus_returns_array() {
         &MetricsConfig::default(),
         None,
     );
-    let resp = app.oneshot(
-        Request::builder().uri("/v1/admin/gpus").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/gpus")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
     let v: Vec<flarion::admin::types::Gpu> = serde_json::from_slice(&body).unwrap();
     // On CPU-only test runs this is empty. On a CUDA build with a visible device it's non-empty.
-    for g in &v { assert!(g.budget_mb > 0); }
+    for g in &v {
+        assert!(g.budget_mb > 0);
+    }
 }
 
 #[tokio::test]
@@ -162,9 +176,15 @@ async fn admin_models_returns_empty_array_for_empty_registry() {
         &MetricsConfig::default(),
         None,
     );
-    let resp = app.oneshot(
-        Request::builder().uri("/v1/admin/models").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
     let v: Vec<flarion::admin::types::Model> = serde_json::from_slice(&body).unwrap();
@@ -175,18 +195,24 @@ async fn admin_models_returns_empty_array_for_empty_registry() {
 async fn admin_requests_tail_returns_most_recent() {
     let registry = Arc::new(BackendRegistry::new());
     let admin = make_admin_state(registry.clone());
-    admin.tracker.record(flarion::admin::types::RequestEvent::Started {
-        id: "a".into(),
-        ts: "2026-04-18T00:00:00Z".into(),
-        route: None,
-        backend: "m".into(),
-    }).await;
-    admin.tracker.record(flarion::admin::types::RequestEvent::Started {
-        id: "b".into(),
-        ts: "2026-04-18T00:00:01Z".into(),
-        route: None,
-        backend: "m".into(),
-    }).await;
+    admin
+        .tracker
+        .record(flarion::admin::types::RequestEvent::Started {
+            id: "a".into(),
+            ts: "2026-04-18T00:00:00Z".into(),
+            route: None,
+            backend: "m".into(),
+        })
+        .await;
+    admin
+        .tracker
+        .record(flarion::admin::types::RequestEvent::Started {
+            id: "b".into(),
+            ts: "2026-04-18T00:00:01Z".into(),
+            route: None,
+            backend: "m".into(),
+        })
+        .await;
 
     let app = create_router_with_admin(
         registry,
@@ -195,16 +221,24 @@ async fn admin_requests_tail_returns_most_recent() {
         &MetricsConfig::default(),
         None,
     );
-    let resp = app.oneshot(
-        Request::builder().uri("/v1/admin/requests?tail=1").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/requests?tail=1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
     let v: Vec<flarion::admin::types::RequestEvent> = serde_json::from_slice(&body).unwrap();
     assert_eq!(v.len(), 1);
     if let flarion::admin::types::RequestEvent::Started { id, .. } = &v[0] {
         assert_eq!(id, "b");
-    } else { panic!("expected Started"); }
+    } else {
+        panic!("expected Started");
+    }
 }
 
 #[tokio::test]
@@ -219,9 +253,15 @@ async fn admin_requests_tail_default_caps_at_1000() {
         None,
     );
     // No tail param — should default to 50 (empty buffer → empty array)
-    let resp = app.oneshot(
-        Request::builder().uri("/v1/admin/requests").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/requests")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
     let v: Vec<flarion::admin::types::RequestEvent> = serde_json::from_slice(&body).unwrap();
@@ -246,37 +286,53 @@ async fn admin_requests_stream_delivers_events() {
 
     // Start the subscribe request. It returns immediately with the SSE
     // response; we read frames from the body.
-    let resp = app.oneshot(
-        Request::builder().uri("/v1/admin/requests/stream").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/requests/stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     // Push an event after the subscription is live.
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        admin_for_push.tracker.record(flarion::admin::types::RequestEvent::Started {
-            id: "s".into(),
-            ts: "2026-04-18T00:00:00Z".into(),
-            route: None,
-            backend: "m".into(),
-        }).await;
+        admin_for_push
+            .tracker
+            .record(flarion::admin::types::RequestEvent::Started {
+                id: "s".into(),
+                ts: "2026-04-18T00:00:00Z".into(),
+                route: None,
+                backend: "m".into(),
+            })
+            .await;
     });
 
     // Read the first SSE frame.
     let mut body = resp.into_body();
-    let frame = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        body.frame(),
-    ).await.expect("timeout waiting for SSE frame").expect("no frame").expect("frame err");
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+        .await
+        .expect("timeout waiting for SSE frame")
+        .expect("no frame")
+        .expect("frame err");
     let bytes = frame.into_data().expect("data frame");
     let text = std::str::from_utf8(&bytes).unwrap();
-    assert!(text.contains("data:"), "expected 'data:' in SSE frame, got: {text}");
-    assert!(text.contains("\"event\":\"started\""), "expected started event, got: {text}");
+    assert!(
+        text.contains("data:"),
+        "expected 'data:' in SSE frame, got: {text}"
+    );
+    assert!(
+        text.contains("\"event\":\"started\""),
+        "expected started event, got: {text}"
+    );
 }
 
 #[tokio::test]
 async fn admin_routes_returns_configured_routes() {
-    use flarion::config::{RouteConfig, RuleConfig, Matchers};
+    use flarion::config::{Matchers, RouteConfig, RuleConfig};
 
     let registry = Arc::new(BackendRegistry::new());
     let admin = Arc::new(AdminState::new(
@@ -303,9 +359,15 @@ async fn admin_routes_returns_configured_routes() {
         &MetricsConfig::default(),
         None,
     );
-    let resp = app.oneshot(
-        Request::builder().uri("/v1/admin/routes").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/routes")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
     let v: Vec<flarion::admin::types::Route> = serde_json::from_slice(&body).unwrap();
@@ -328,9 +390,15 @@ async fn admin_routes_empty_when_no_routes_configured() {
         &MetricsConfig::default(),
         None,
     );
-    let resp = app.oneshot(
-        Request::builder().uri("/v1/admin/routes").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/routes")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
     let v: Vec<flarion::admin::types::Route> = serde_json::from_slice(&body).unwrap();
@@ -366,13 +434,22 @@ async fn admin_config_redacts_api_keys() {
         &MetricsConfig::default(),
         None,
     );
-    let resp = app.oneshot(
-        Request::builder().uri("/v1/admin/config").body(Body::empty()).unwrap(),
-    ).await.unwrap();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/admin/config")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let keys = v.pointer("/server/api_keys").and_then(|k| k.as_array()).expect("api_keys array");
+    let keys = v
+        .pointer("/server/api_keys")
+        .and_then(|k| k.as_array())
+        .expect("api_keys array");
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].as_str().unwrap(), "***");
 }

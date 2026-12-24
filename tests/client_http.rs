@@ -49,9 +49,10 @@ async fn version_surfaces_401_as_unauthorized() {
 async fn version_surfaces_unreachable_for_bad_host() {
     let c = FlarionClient::new(Endpoint {
         name: "bad".into(),
-        url: "http://127.0.0.1:1".into(),   // nothing listens on port 1
+        url: "http://127.0.0.1:1".into(), // nothing listens on port 1
         api_key: None,
-    }).unwrap();
+    })
+    .unwrap();
     let err = c.version().await.unwrap_err();
     assert!(
         matches!(err, ClientError::Unreachable { .. } | ClientError::Timeout),
@@ -76,7 +77,8 @@ async fn version_includes_bearer_auth_header_when_key_set() {
         name: "t".into(),
         url: server.uri(),
         api_key: Some("my-key".into()),
-    }).unwrap();
+    })
+    .unwrap();
     c.version().await.unwrap();
     // If the header didn't match, wiremock would've returned 404 and the call would fail.
 }
@@ -91,9 +93,11 @@ async fn status_parses_with_minimal_shape() {
         "in_flight_total": 0,
         "recent": { "requests_last_60s": 0, "errors_last_60s": 0, "ttft_p50_ms": null, "ttft_p95_ms": null }
     });
-    Mock::given(method("GET")).and(path("/v1/admin/status"))
+    Mock::given(method("GET"))
+        .and(path("/v1/admin/status"))
         .respond_with(ResponseTemplate::new(200).set_body_json(body))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let c = FlarionClient::new(mk_endpoint(server.uri())).unwrap();
     let s = c.status().await.unwrap();
     assert_eq!(s.server.version, "0.9.0");
@@ -118,9 +122,11 @@ async fn gpus_parses_array() {
 #[tokio::test]
 async fn models_parses_empty_array() {
     let server = MockServer::start().await;
-    Mock::given(method("GET")).and(path("/v1/admin/models"))
+    Mock::given(method("GET"))
+        .and(path("/v1/admin/models"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let c = FlarionClient::new(mk_endpoint(server.uri())).unwrap();
     let m = c.models().await.unwrap();
     assert!(m.is_empty());
@@ -129,11 +135,13 @@ async fn models_parses_empty_array() {
 #[tokio::test]
 async fn routes_parses_array() {
     let server = MockServer::start().await;
-    Mock::given(method("GET")).and(path("/v1/admin/routes"))
+    Mock::given(method("GET"))
+        .and(path("/v1/admin/routes"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
             { "id": "chat", "fallback_count": 0, "rules": [] }
         ])))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let c = FlarionClient::new(mk_endpoint(server.uri())).unwrap();
     let r = c.routes().await.unwrap();
     assert_eq!(r.len(), 1);
@@ -148,7 +156,8 @@ async fn requests_includes_tail_query() {
         .and(path("/v1/admin/requests"))
         .and(query_param("tail", "25"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let c = FlarionClient::new(mk_endpoint(server.uri())).unwrap();
     let r = c.requests(25).await.unwrap();
     assert!(r.is_empty());
@@ -157,22 +166,29 @@ async fn requests_includes_tail_query() {
 #[tokio::test]
 async fn effective_config_returns_json_value() {
     let server = MockServer::start().await;
-    Mock::given(method("GET")).and(path("/v1/admin/config"))
+    Mock::given(method("GET"))
+        .and(path("/v1/admin/config"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "server": { "api_keys": ["***"] }
         })))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let c = FlarionClient::new(mk_endpoint(server.uri())).unwrap();
     let v = c.effective_config().await.unwrap();
-    assert_eq!(v.pointer("/server/api_keys/0").and_then(|v| v.as_str()), Some("***"));
+    assert_eq!(
+        v.pointer("/server/api_keys/0").and_then(|v| v.as_str()),
+        Some("***")
+    );
 }
 
 #[tokio::test]
 async fn health_returns_json() {
     let server = MockServer::start().await;
-    Mock::given(method("GET")).and(path("/health"))
+    Mock::given(method("GET"))
+        .and(path("/health"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"status": "ok"})))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let c = FlarionClient::new(mk_endpoint(server.uri())).unwrap();
     let v = c.health().await.unwrap();
     assert_eq!(v.get("status").and_then(|v| v.as_str()), Some("ok"));
@@ -184,7 +200,8 @@ async fn load_model_success() {
     Mock::given(method("POST"))
         .and(path("/v1/admin/models/m/load"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"loaded":"m"})))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let c = FlarionClient::new(mk_endpoint(server.uri())).unwrap();
     c.load_model("m").await.unwrap();
 }
@@ -195,7 +212,8 @@ async fn load_model_maps_404_to_not_found() {
     Mock::given(method("POST"))
         .and(path("/v1/admin/models/nope/load"))
         .respond_with(ResponseTemplate::new(404))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let c = FlarionClient::new(mk_endpoint(server.uri())).unwrap();
     let err = c.load_model("nope").await.unwrap_err();
     assert!(matches!(err, ClientError::NotFound { .. }), "got: {err:?}");
@@ -207,7 +225,8 @@ async fn unload_model_maps_409_to_conflict() {
     Mock::given(method("POST"))
         .and(path("/v1/admin/models/m/unload"))
         .respond_with(ResponseTemplate::new(409).set_body_string("busy"))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let c = FlarionClient::new(mk_endpoint(server.uri())).unwrap();
     let err = c.unload_model("m").await.unwrap_err();
     assert!(matches!(err, ClientError::Conflict { .. }), "got: {err:?}");
@@ -219,7 +238,8 @@ async fn pin_model_true_hits_pin_path() {
     Mock::given(method("POST"))
         .and(path("/v1/admin/models/m/pin"))
         .respond_with(ResponseTemplate::new(200))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let c = FlarionClient::new(mk_endpoint(server.uri())).unwrap();
     c.pin_model("m", true).await.unwrap();
 }
@@ -230,7 +250,8 @@ async fn pin_model_false_hits_unpin_path() {
     Mock::given(method("POST"))
         .and(path("/v1/admin/models/m/unpin"))
         .respond_with(ResponseTemplate::new(200))
-        .mount(&server).await;
+        .mount(&server)
+        .await;
     let c = FlarionClient::new(mk_endpoint(server.uri())).unwrap();
     c.pin_model("m", false).await.unwrap();
 }

@@ -22,10 +22,18 @@ pub struct StatusArgs {
 }
 
 impl crate::cli::resolve::EndpointArgs for StatusArgs {
-    fn url(&self) -> Option<&str> { self.url.as_deref() }
-    fn api_key(&self) -> Option<&str> { self.api_key.as_deref() }
-    fn endpoint(&self) -> Option<&str> { self.endpoint.as_deref() }
-    fn client_config(&self) -> Option<&std::path::Path> { self.client_config.as_deref() }
+    fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+    fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+    fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_deref()
+    }
+    fn client_config(&self) -> Option<&std::path::Path> {
+        self.client_config.as_deref()
+    }
 }
 
 pub async fn run(args: StatusArgs) -> anyhow::Result<()> {
@@ -38,11 +46,16 @@ pub async fn run(args: StatusArgs) -> anyhow::Result<()> {
     let status = match client.status().await {
         Ok(s) => s,
         Err(crate::cli::error::ClientError::Unreachable { url, .. }) => {
-            eprintln!("flarion: can't reach {url} — is the server running? (try 'flarion endpoints test')");
+            eprintln!(
+                "flarion: can't reach {url} — is the server running? (try 'flarion endpoints test')"
+            );
             std::process::exit(3);
         }
         Err(crate::cli::error::ClientError::Unauthorized) => {
-            eprintln!("flarion: unauthorized — check api key for endpoint '{}'", endpoint.name);
+            eprintln!(
+                "flarion: unauthorized — check api key for endpoint '{}'",
+                endpoint.name
+            );
             std::process::exit(2);
         }
         Err(e) => {
@@ -108,9 +121,7 @@ fn render_human(s: &Status) -> String {
     ));
     out.push_str(&format!(
         "\n  in-flight: {}  ·  60s: {} req, {} err",
-        s.in_flight_total,
-        s.recent.requests_last_60s,
-        s.recent.errors_last_60s,
+        s.in_flight_total, s.recent.requests_last_60s, s.recent.errors_last_60s,
     ));
     if let (Some(p50), Some(p95)) = (s.recent.ttft_p50_ms, s.recent.ttft_p95_ms) {
         out.push_str(&format!("  ·  TTFT p50 {p50}ms  p95 {p95}ms"));

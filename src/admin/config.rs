@@ -45,9 +45,10 @@ fn redact_secret(v: &mut Value) {
         Value::Array(arr) => {
             for el in arr.iter_mut() {
                 if let Value::String(s) = el
-                    && !(s.starts_with("${") && s.ends_with('}')) {
-                        *s = "***".into();
-                    }
+                    && !(s.starts_with("${") && s.ends_with('}'))
+                {
+                    *s = "***".into();
+                }
             }
         }
         _ => {}
@@ -91,10 +92,13 @@ mod tests {
             "models": [{ "id": "m", "api_key": "abc" }]
         });
         redact(&mut v);
-        assert_eq!(v, json!({
-            "server": { "api_keys": ["***"] },
-            "models": [{ "id": "m", "api_key": "***" }]
-        }));
+        assert_eq!(
+            v,
+            json!({
+                "server": { "api_keys": ["***"] },
+                "models": [{ "id": "m", "api_key": "***" }]
+            })
+        );
     }
 
     #[test]

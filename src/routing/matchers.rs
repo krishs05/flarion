@@ -198,16 +198,12 @@ impl CompiledMatchers {
             }
         }
         for (key_lower, v) in &self.header_equals {
-            let actual = ctx
-                .headers
-                .get(key_lower)
-                .map(String::as_str)
-                .or_else(|| {
-                    ctx.headers
-                        .iter()
-                        .find(|(hk, _)| hk.eq_ignore_ascii_case(key_lower))
-                        .map(|(_, hv)| hv.as_str())
-                });
+            let actual = ctx.headers.get(key_lower).map(String::as_str).or_else(|| {
+                ctx.headers
+                    .iter()
+                    .find(|(hk, _)| hk.eq_ignore_ascii_case(key_lower))
+                    .map(|(_, hv)| hv.as_str())
+            });
             if actual != Some(v.as_str()) {
                 return false;
             }

@@ -120,6 +120,9 @@ mod tests {
     fn nocolor_mode_returns_ascii_fallback() {
         let s = render_mark(16, RenderMode::NoColor);
         assert!(!s.is_empty());
-        assert!(!s.contains("\x1b["), "ASCII fallback should not contain ANSI escapes");
+        assert!(
+            !s.contains("\x1b["),
+            "ASCII fallback should not contain ANSI escapes"
+        );
     }
 }

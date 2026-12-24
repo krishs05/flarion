@@ -47,41 +47,57 @@ impl CachedClient {
 
     pub async fn status(&self) -> Result<Status, ClientError> {
         if let Some(c) = self.status.read().await.as_ref()
-            && c.is_fresh() {
-                return Ok(c.value.clone());
-            }
+            && c.is_fresh()
+        {
+            return Ok(c.value.clone());
+        }
         let fresh = self.inner.status().await?;
-        *self.status.write().await = Some(Cached { value: fresh.clone(), fetched_at: Instant::now() });
+        *self.status.write().await = Some(Cached {
+            value: fresh.clone(),
+            fetched_at: Instant::now(),
+        });
         Ok(fresh)
     }
 
     pub async fn gpus(&self) -> Result<Vec<Gpu>, ClientError> {
         if let Some(c) = self.gpus.read().await.as_ref()
-            && c.is_fresh() {
-                return Ok(c.value.clone());
-            }
+            && c.is_fresh()
+        {
+            return Ok(c.value.clone());
+        }
         let fresh = self.inner.gpus().await?;
-        *self.gpus.write().await = Some(Cached { value: fresh.clone(), fetched_at: Instant::now() });
+        *self.gpus.write().await = Some(Cached {
+            value: fresh.clone(),
+            fetched_at: Instant::now(),
+        });
         Ok(fresh)
     }
 
     pub async fn models(&self) -> Result<Vec<Model>, ClientError> {
         if let Some(c) = self.models.read().await.as_ref()
-            && c.is_fresh() {
-                return Ok(c.value.clone());
-            }
+            && c.is_fresh()
+        {
+            return Ok(c.value.clone());
+        }
         let fresh = self.inner.models().await?;
-        *self.models.write().await = Some(Cached { value: fresh.clone(), fetched_at: Instant::now() });
+        *self.models.write().await = Some(Cached {
+            value: fresh.clone(),
+            fetched_at: Instant::now(),
+        });
         Ok(fresh)
     }
 
     pub async fn routes(&self) -> Result<Vec<Route>, ClientError> {
         if let Some(c) = self.routes.read().await.as_ref()
-            && c.is_fresh() {
-                return Ok(c.value.clone());
-            }
+            && c.is_fresh()
+        {
+            return Ok(c.value.clone());
+        }
         let fresh = self.inner.routes().await?;
-        *self.routes.write().await = Some(Cached { value: fresh.clone(), fetched_at: Instant::now() });
+        *self.routes.write().await = Some(Cached {
+            value: fresh.clone(),
+            fetched_at: Instant::now(),
+        });
         Ok(fresh)
     }
 
@@ -142,16 +158,21 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_c = hits.clone();
         let body = status_body();
-        Mock::given(method("GET")).and(path("/v1/admin/status"))
+        Mock::given(method("GET"))
+            .and(path("/v1/admin/status"))
             .respond_with(move |_req: &wiremock::Request| {
                 hits_c.fetch_add(1, Ordering::SeqCst);
                 ResponseTemplate::new(200).set_body_json(body.clone())
             })
-            .mount(&server).await;
+            .mount(&server)
+            .await;
 
         let inner = FlarionClient::new(Endpoint {
-            name: "t".into(), url: server.uri(), api_key: None,
-        }).unwrap();
+            name: "t".into(),
+            url: server.uri(),
+            api_key: None,
+        })
+        .unwrap();
         let c = CachedClient::new(inner);
         c.status().await.unwrap();
         c.status().await.unwrap();
@@ -164,23 +185,32 @@ mod tests {
         let status_hits = Arc::new(AtomicUsize::new(0));
         let status_hits_c = status_hits.clone();
         let body = status_body();
-        Mock::given(method("GET")).and(path("/v1/admin/status"))
+        Mock::given(method("GET"))
+            .and(path("/v1/admin/status"))
             .respond_with(move |_req: &wiremock::Request| {
                 status_hits_c.fetch_add(1, Ordering::SeqCst);
                 ResponseTemplate::new(200).set_body_json(body.clone())
             })
-            .mount(&server).await;
-        Mock::given(method("POST")).and(path("/v1/admin/models/m/load"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"loaded":"m"})))
-            .mount(&server).await;
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/admin/models/m/load"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"loaded":"m"})),
+            )
+            .mount(&server)
+            .await;
 
         let inner = FlarionClient::new(Endpoint {
-            name: "t".into(), url: server.uri(), api_key: None,
-        }).unwrap();
+            name: "t".into(),
+            url: server.uri(),
+            api_key: None,
+        })
+        .unwrap();
         let c = CachedClient::new(inner);
-        c.status().await.unwrap();           // 1 hit
-        c.load_model("m").await.unwrap();    // invalidates
-        c.status().await.unwrap();           // 2 hits (cache was invalidated)
+        c.status().await.unwrap(); // 1 hit
+        c.load_model("m").await.unwrap(); // invalidates
+        c.status().await.unwrap(); // 2 hits (cache was invalidated)
         assert_eq!(status_hits.load(Ordering::SeqCst), 2);
     }
 
@@ -190,23 +220,30 @@ mod tests {
         let status_hits = Arc::new(AtomicUsize::new(0));
         let status_hits_c = status_hits.clone();
         let body = status_body();
-        Mock::given(method("GET")).and(path("/v1/admin/status"))
+        Mock::given(method("GET"))
+            .and(path("/v1/admin/status"))
             .respond_with(move |_req: &wiremock::Request| {
                 status_hits_c.fetch_add(1, Ordering::SeqCst);
                 ResponseTemplate::new(200).set_body_json(body.clone())
             })
-            .mount(&server).await;
-        Mock::given(method("POST")).and(path("/v1/admin/models/m/unload"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/admin/models/m/unload"))
             .respond_with(ResponseTemplate::new(409).set_body_string("busy"))
-            .mount(&server).await;
+            .mount(&server)
+            .await;
 
         let inner = FlarionClient::new(Endpoint {
-            name: "t".into(), url: server.uri(), api_key: None,
-        }).unwrap();
+            name: "t".into(),
+            url: server.uri(),
+            api_key: None,
+        })
+        .unwrap();
         let c = CachedClient::new(inner);
-        c.status().await.unwrap();                                  // 1 hit
-        let _ = c.unload_model("m").await;                          // fails with 409
-        c.status().await.unwrap();                                  // still 1 hit (cache intact)
+        c.status().await.unwrap(); // 1 hit
+        let _ = c.unload_model("m").await; // fails with 409
+        c.status().await.unwrap(); // still 1 hit (cache intact)
         assert_eq!(status_hits.load(Ordering::SeqCst), 1);
     }
 
@@ -217,22 +254,29 @@ mod tests {
         let gpus_hits_c = gpus_hits.clone();
         let models_hits = Arc::new(AtomicUsize::new(0));
         let models_hits_c = models_hits.clone();
-        Mock::given(method("GET")).and(path("/v1/admin/gpus"))
+        Mock::given(method("GET"))
+            .and(path("/v1/admin/gpus"))
             .respond_with(move |_req: &wiremock::Request| {
                 gpus_hits_c.fetch_add(1, Ordering::SeqCst);
                 ResponseTemplate::new(200).set_body_json(serde_json::json!([]))
             })
-            .mount(&server).await;
-        Mock::given(method("GET")).and(path("/v1/admin/models"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/admin/models"))
             .respond_with(move |_req: &wiremock::Request| {
                 models_hits_c.fetch_add(1, Ordering::SeqCst);
                 ResponseTemplate::new(200).set_body_json(serde_json::json!([]))
             })
-            .mount(&server).await;
+            .mount(&server)
+            .await;
 
         let inner = FlarionClient::new(Endpoint {
-            name: "t".into(), url: server.uri(), api_key: None,
-        }).unwrap();
+            name: "t".into(),
+            url: server.uri(),
+            api_key: None,
+        })
+        .unwrap();
         let c = CachedClient::new(inner);
         c.gpus().await.unwrap();
         c.gpus().await.unwrap();
