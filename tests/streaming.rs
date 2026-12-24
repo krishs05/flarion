@@ -552,3 +552,63 @@ async fn a_client_that_leaves_during_the_wait_is_counted_as_canceled() {
         "{events:?}"
     );
 }
+
+/// The exact bytes that OpenAI clients get, for a stream with every kind of
+/// chunk. Written against the code before the handler was split up.
+#[tokio::test]
+async fn openai_stream_bytes_are_pinned() {
+    let call = serde_json::json!({"tool_calls": [{"index": 0, "id": "call_1",
+        "type": "function", "function": {"name": "f", "arguments": "{\"a\":1}"}}]});
+    let mut usage = chunk(serde_json::json!({}), None);
+    usage.id = "u".into();
+    usage.choices.clear();
+    usage.usage = Some(flarion::api::types::Usage::new(3, 4));
+    let chunks = || {
+        vec![
+            (NOW, role()),
+            (NOW, text("Hi \"there\"\n\u{1F680}")),
+            (NOW, chunk(call.clone(), None)),
+            (NOW, chunk(serde_json::json!({}), Some("tool_calls"))),
+            (NOW, usage.clone()),
+        ]
+    };
+    let head = concat!(
+        r#"data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"mock","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#,
+        "\n\n",
+        r#"data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"mock","choices":[{"index":0,"delta":{"content":"Hi \"there\"\n🚀"},"finish_reason":null}]}"#,
+        "\n\n",
+        r#"data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"mock","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"f","arguments":"{\"a\":1}"}}]},"finish_reason":null}]}"#,
+        "\n\n",
+        r#"data: {"id":"c","object":"chat.completion.chunk","created":1,"model":"mock","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        "\n\n",
+    );
+    let usage_event = concat!(
+        r#"data: {"id":"u","object":"chat.completion.chunk","created":1,"model":"mock","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}"#,
+        "\n\n",
+    );
+    let error_event = concat!(
+        "event: error\n",
+        r#"data: {"error":{"message":"upstream streaming error","type":"server_error","code":"upstream_error"}}"#,
+        "\n\n",
+    );
+    let done = "data: [DONE]\n\n";
+
+    let (_, body) = stream_text(script(chunks(), Ok(())), include_usage()).await;
+    assert_eq!(body, format!("{head}{usage_event}{done}"));
+    let (_, body) = stream_text(script(chunks(), Ok(())), serde_json::json!({})).await;
+    assert_eq!(body, format!("{head}{done}"));
+    let failed = Err(EngineError::Network("gone".into()));
+    let (_, body) = stream_text(script(chunks(), failed), include_usage()).await;
+    assert_eq!(body, format!("{head}{error_event}"));
+
+    let mock = Arc::new(MockBackend::succeeding("mock", "Hi \"there\""));
+    let (_, body) = stream_text(mock, serde_json::json!({"stream": false})).await;
+    assert_eq!(
+        body,
+        concat!(
+            r#"{"id":"chatcmpl-mock-mock","object":"chat.completion","created":0,"model":"mock","#,
+            r#""choices":[{"index":0,"message":{"role":"assistant","content":"Hi \"there\""},"finish_reason":"stop"}],"#,
+            r#""usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#
+        )
+    );
+}
