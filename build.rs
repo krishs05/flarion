@@ -47,16 +47,22 @@ fn main() {
 /// nothing tells cargo to build it again. Only a warning: outside this
 /// repository cargo does not read `.cargo/config.toml`, and that has to build.
 fn warn_if_unpatched(modules: &Path) {
-    const MARKER: &[u8] = b"flarion-amx-patch-1"; // set in patches/llama.cpp/mmq.cpp
+    println!("cargo:rerun-if-env-changed=GGML_FLARION_PATCH");
     let target = |key| env::var(key).unwrap_or_default();
     if target("CARGO_CFG_TARGET_OS") != "linux" || target("CARGO_CFG_TARGET_ARCH") != "x86_64" {
         return;
     }
+    // The text in patches/llama.cpp/mmq.cpp, with its final NUL so that patch 1
+    // is not found in patch 10. Outside the repository any number will do.
+    let marker = match env::var("GGML_FLARION_PATCH") {
+        Ok(number) => format!("flarion-amx-patch-{number}\0"),
+        Err(_) => "flarion-amx-patch-".to_owned(),
+    };
     let patched = fs::read(modules.join("libggml-cpu-sapphirerapids.so"))
-        .is_ok_and(|module| module.windows(MARKER.len()).any(|w| w == MARKER));
+        .is_ok_and(|module| module.windows(marker.len()).any(|w| w == marker.as_bytes()));
     if !patched {
         println!(
-            "cargo:warning=AMX patch missing; run cargo clean -p llama-cpp-sys-2 \
+            "cargo:warning=AMX patch missing or outdated; run cargo clean -p llama-cpp-sys-2 \
              (add --release for release builds) and build again from the repository"
         );
     }

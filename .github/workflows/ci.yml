@@ -69,7 +69,11 @@ jobs:
       - name: cargo build
         run: cargo build --features cpu-dispatch
       - name: The AMX module contains the patch
-        run: grep -q flarion-amx-patch-1 target/debug/libggml-cpu-sapphirerapids.so
+        run: |
+          number=$(sed -n 's/^GGML_FLARION_PATCH = "\(.*\)"$/\1/p' .cargo/config.toml)
+          grep -aqP "flarion-amx-patch-$number\x00" target/debug/libggml-cpu-sapphirerapids.so
+      - name: Another patch number builds llama.cpp again and is noticed
+        run: GGML_FLARION_PATCH=other cargo build --features cpu-dispatch 2>&1 | grep "AMX patch missing or outdated"
       - name: amx-mmq.patch describes mmq.cpp
         run: |
           hash=$(patch -R -o - patches/llama.cpp/mmq.cpp patches/llama.cpp/amx-mmq.patch | sha256sum | cut -d' ' -f1)
