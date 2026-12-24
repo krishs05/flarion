@@ -321,10 +321,10 @@ Coding agents need more than the defaults:
 
 - Set `context_size` to at least `32768`. The first request of Claude Code is about 49 KB, and the default context of 4096 tokens cannot hold it. A prompt that is too long gets the error that tells such clients to compact the conversation.
 - Claude Code asks for up to 32000 tokens per reply. `max_tokens_cap` (default 8192) shortens that silently.
-- On a CPU, reading that first prompt takes a minute or more. Later requests reuse it. The stream sends a `ping` every 10 seconds meanwhile.
+- On a CPU, reading that first prompt takes minutes: about 3 for its 12,000 tokens with a 1.7B model on 4 cores. The stream sends a `ping` every 10 seconds meanwhile. Later requests of the conversation reuse the prompt, and new conversations in the same directory reuse the system prompt and the tools.
 - Small models handle a large set of tools poorly.
 
-Not supported: images and documents, server tools such as web search, and `/v1/messages/count_tokens` (404). Fields that Flarion does not know, for example `thinking` and `cache_control`, are ignored. A reply that opens with `<think>` text gets a `thinking` block.
+Not supported: images and documents, server tools such as web search, and `/v1/messages/count_tokens` (404). Other fields are ignored, among them `thinking`, `cache_control` and `output_config` with its structured outputs. A reply that opens with `<think>` text gets a `thinking` block.
 
 **Anthropic models.** Requests to a `backend = "anthropic"` model are translated as well, so prompt caching, thinking and beta features are lost and long sessions cost more than a direct connection. Flarion logs one warning per model.
 
