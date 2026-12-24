@@ -38,11 +38,11 @@ pub async fn run(args: GpuArgs) -> anyhow::Result<()> {
         None => gpus,
     };
 
-    if let Some(id) = args.id {
-        if filtered.is_empty() {
-            eprintln!("flarion: no such GPU (id={id})");
-            std::process::exit(4);
-        }
+    if let Some(id) = args.id
+        && filtered.is_empty()
+    {
+        eprintln!("flarion: no such GPU (id={id})");
+        std::process::exit(4);
     }
 
     if args.json {
@@ -51,9 +51,8 @@ pub async fn run(args: GpuArgs) -> anyhow::Result<()> {
         println!("no GPUs detected (CPU-only build or no NVML-visible devices)");
     } else {
         for g in &filtered {
-            let pct = if g.budget_mb > 0 {
-                100 * (g.budget_mb - g.free_mb) / g.budget_mb
-            } else { 0 };
+            let used_mb = g.budget_mb.saturating_sub(g.free_mb);
+            let pct = (100 * used_mb).checked_div(g.budget_mb).unwrap_or(0);
             println!(
                 "[{}] {:<28}  {:>5} / {:>5} MB free  ({}% used)  models: {}",
                 g.id, g.name, g.free_mb, g.budget_mb, pct,

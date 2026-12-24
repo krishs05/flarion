@@ -3800,7 +3800,10 @@ vram_mb = 6000
     #[test]
     fn test_dtype_rejects_unknown_variant() {
         #[derive(Debug, serde::Deserialize)]
-        struct Wrap { dtype: Dtype }
+        struct Wrap {
+            #[allow(dead_code)] // only the parse error matters here
+            dtype: Dtype,
+        }
         let toml = r#"dtype = "fp32""#;
         let err = toml::from_str::<Wrap>(toml).unwrap_err();
         assert!(err.to_string().contains("fp32"), "unexpected error: {err}");

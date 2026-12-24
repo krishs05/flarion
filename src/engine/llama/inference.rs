@@ -1945,10 +1945,7 @@ impl ModelAdapter for LlamaAdapter {
                 let decoded_len = slot.tokens.len() + drafted.len();
 
                 let mut accepted = 0;
-                loop {
-                    let SlotPhase::Decode { req, .. } = &mut slot.phase else {
-                        break;
-                    };
+                while let SlotPhase::Decode { req, .. } = &mut slot.phase {
                     // `sample` also accepts the token into the sampler state.
                     let token = req.sampler.sample(ctx, batch_idx + accepted as i32);
                     let agreed = drafted.get(accepted) == Some(&token);
