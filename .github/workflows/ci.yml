@@ -55,6 +55,26 @@ jobs:
       - name: cargo test
         run: cargo test
 
+  cpu-dispatch:
+    name: CPU dispatch build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake
+      - name: cargo build
+        run: cargo build --features cpu-dispatch
+      - name: The AMX module contains the patch
+        run: grep -q flarion-amx-patch-1 target/debug/libggml-cpu-sapphirerapids.so
+      - name: amx-mmq.patch describes mmq.cpp
+        run: |
+          hash=$(patch -R -o - patches/llama.cpp/mmq.cpp patches/llama.cpp/amx-mmq.patch | sha256sum | cut -d' ' -f1)
+          grep "$hash" patches/llama.cpp/overlay.cmake
+
   fmt:
     name: Format
     runs-on: ubuntu-latest
