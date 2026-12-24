@@ -4,18 +4,19 @@ use axum::http::{HeaderMap, HeaderValue};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
-use tokio_stream::StreamExt;
-use tokio_stream::wrappers::ReceiverStream;
 
 use crate::api::extract::ApiJson;
-use crate::api::types::{ChatCompletionChunk, ChatCompletionRequest, Usage};
+use crate::api::types::{
+    ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, Usage,
+};
 use crate::error::ApiError;
 use crate::metrics::{COMPLETION_TOKENS, PROMPT_TOKENS, REQUEST_DURATION_SECONDS, REQUESTS_TOTAL};
 use crate::routing::matchers::estimate_prompt_tokens;
 use crate::routing::trace::{REQUEST_HEADERS, RouteTrace, with_trace};
+use crate::server::ApiState;
 
 /// RAII guard that decrements the in-flight counter when dropped (armed).
 /// Used only for the non-streaming path; the guard stays armed so Drop
@@ -45,9 +46,9 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// RAII guard for the streaming path. Moved into `done_stream` so it is
+/// RAII guard for the streaming path. Held by [`ChatStream`] so it is
 /// consumed (and disarmed) when the terminal SSE future resolves. If the
-/// client disconnects before `done_stream` runs, the future is dropped,
+/// client disconnects before that, the stream is dropped,
 /// taking the guard with it; Drop then records the request as canceled.
 struct InFlightStreamGuard {
     admin: Option<Arc<crate::admin::state::AdminState>>,
@@ -59,7 +60,7 @@ struct InFlightStreamGuard {
 }
 
 impl InFlightStreamGuard {
-    /// Called from `done_stream` on clean terminus — disarms, decrements the
+    /// Called at the end of the reply — disarms, decrements the
     /// counter, emits `Completed`, or `Failed` when there is an `err_reason`.
     async fn finalize(mut self, usage: Option<&Usage>, err_reason: Option<String>) {
         self.armed = false;
@@ -94,7 +95,7 @@ impl InFlightStreamGuard {
     }
 }
 
-/// If the SSE stream is dropped mid-flight (client disconnect), `done_stream`
+/// If the SSE stream is dropped mid-flight (client disconnect), its last event
 /// is dropped without running, so `finalize` never fires. Drop here balances
 /// the counter and counts the cancel. Recording the event needs an `.await`,
 /// so that part moves to a task.
@@ -212,19 +213,117 @@ async fn finish_stream(
     guard.finalize(usage, err.map(ToString::to_string)).await;
 }
 
-/// What the terminal SSE events need to know about the chunks before them.
-#[derive(Default)]
-struct StreamTail {
+/// The outcome of a chat request, before it is written in a client's format.
+pub(crate) enum ChatOutcome {
+    Full {
+        response: ChatCompletionResponse,
+        /// `x-flarion-*`: which route and backend served the request.
+        headers: HeaderMap,
+    },
+    Stream(ChatStream),
+}
+
+pub(crate) enum ChatEvent {
+    /// Always has choices and never a usage.
+    Chunk(ChatCompletionChunk),
+    /// The reply is complete. `usage` is a chunk without choices.
+    Finished { usage: Option<ChatCompletionChunk> },
+    /// The reply failed. The error is safe to show to the client.
+    Failed(ApiError),
+}
+
+/// A running reply. Dropping it before its last event cancels the reply and
+/// counts it as canceled.
+pub(crate) struct ChatStream {
+    early: std::vec::IntoIter<ChatCompletionChunk>,
+    rx: mpsc::Receiver<ChatCompletionChunk>,
+    err_rx: oneshot::Receiver<ApiError>,
+    /// `None` once the last event is out.
+    guard: Option<InFlightStreamGuard>,
+    estimated_prompt_tokens: f64,
     finished: bool,
-    /// The final `choices: []` chunk, ready to send.
     usage_chunk: Option<ChatCompletionChunk>,
 }
 
+impl ChatStream {
+    /// The next event; `None` after `Finished` or `Failed`.
+    pub(crate) async fn next(&mut self) -> Option<ChatEvent> {
+        self.guard.as_ref()?;
+        loop {
+            let next = match self.early.next() {
+                Some(chunk) => Some(chunk),
+                None => self.rx.recv().await,
+            };
+            let Some(mut chunk) = next else {
+                return self.end().await;
+            };
+            self.finished |= chunk.choices.iter().any(|c| c.finish_reason.is_some());
+            if let Some(usage) = chunk.usage.take() {
+                self.usage_chunk = Some(ChatCompletionChunk {
+                    id: chunk.id.clone(),
+                    object: chunk.object.clone(),
+                    created: chunk.created,
+                    model: chunk.model.clone(),
+                    choices: Vec::new(),
+                    usage: Some(usage),
+                });
+            }
+            // Upstreams send usage on its own; the client gets it at the end.
+            if !chunk.choices.is_empty() {
+                return Some(ChatEvent::Chunk(chunk));
+            }
+        }
+    }
+
+    async fn end(&mut self) -> Option<ChatEvent> {
+        let mut err = (&mut self.err_rx)
+            .await
+            .ok()
+            .map(ApiError::for_running_stream);
+        // The client is still here, so a missing finish_reason means that
+        // the reply was cut short, whatever the backend says.
+        if err.is_none() && !self.finished {
+            err = Some(cut_short());
+        }
+        self.close(err.as_ref()).await;
+        Some(match err {
+            Some(err) => ChatEvent::Failed(err),
+            None => ChatEvent::Finished {
+                usage: self.usage_chunk.take(),
+            },
+        })
+    }
+
+    async fn close(&mut self, err: Option<&ApiError>) {
+        let usage = self.usage_chunk.as_ref().and_then(|c| c.usage.as_ref());
+        if let Some(guard) = self.guard.take() {
+            finish_stream(guard, self.estimated_prompt_tokens, usage, err).await;
+        }
+    }
+}
+
+/// `POST /v1/chat/completions`.
 pub async fn chat_completions(
-    State(state): State<crate::server::ApiState>,
+    State(state): State<ApiState>,
     headers: HeaderMap,
-    ApiJson(mut request): ApiJson<ChatCompletionRequest>,
+    ApiJson(request): ApiJson<ChatCompletionRequest>,
 ) -> Result<axum::response::Response, ApiError> {
+    let include_usage = request.wants_stream_usage();
+    Ok(match run_chat(&state, &headers, request).await? {
+        ChatOutcome::Full { response, headers } => (headers, Json(response)).into_response(),
+        ChatOutcome::Stream(chat) => openai_sse(chat, include_usage),
+    })
+}
+
+/// Serve `request`: everything about it that no client format has a say in.
+///
+/// A streamed reply is returned once it has output, or after the waits of
+/// [`await_output`], so failures before that are plain errors.
+pub(crate) async fn run_chat(
+    state: &ApiState,
+    headers: &HeaderMap,
+    mut request: ChatCompletionRequest,
+) -> Result<ChatOutcome, ApiError> {
     let start = Instant::now();
     let registry = state.registry.clone();
     let admin = state.admin.clone();
@@ -255,7 +354,7 @@ pub async fn chat_completions(
     }
 
     let header_map = if backend.needs_headers() {
-        headers_to_map(&headers)
+        headers_to_map(headers)
     } else {
         std::collections::HashMap::new()
     };
@@ -267,7 +366,6 @@ pub async fn chat_completions(
     let prompt_tokens = estimate_prompt_tokens(&request) as f64;
     let model_id = request.model.clone();
     let is_stream = request.stream;
-    let include_usage = request.wants_stream_usage();
 
     let req_id = if admin.is_some() {
         format!("req_{}", uuid::Uuid::new_v4().simple())
@@ -332,82 +430,15 @@ pub async fn chat_completions(
             return Err(err);
         }
 
-        let tail = Arc::new(Mutex::new(StreamTail::default()));
-        let tail_w = tail.clone();
-        let mut encoder = FastSseChunkEncoder::new();
-        let chunks = tokio_stream::iter(early).chain(ReceiverStream::new(rx));
-        let stream = chunks.filter_map(move |mut chunk| {
-            let finished = chunk.choices.iter().any(|c| c.finish_reason.is_some());
-            let usage = chunk.usage.take();
-            if finished || usage.is_some() {
-                let mut tail = tail_w.lock().unwrap_or_else(|e| e.into_inner());
-                tail.finished |= finished;
-                if usage.is_some() {
-                    tail.usage_chunk = Some(ChatCompletionChunk {
-                        id: chunk.id.clone(),
-                        object: chunk.object.clone(),
-                        created: chunk.created,
-                        model: chunk.model.clone(),
-                        choices: Vec::new(),
-                        usage,
-                    });
-                }
-            }
-            // Upstreams send usage on its own; the client gets it at the end.
-            if chunk.choices.is_empty() {
-                return None;
-            }
-            Some(match encoder.encode(&chunk) {
-                Ok(data) => Ok::<_, Infallible>(Event::default().data(data)),
-                Err(e) => {
-                    // Serialization failure is a bug in our own types; emit
-                    // a visible SSE `error` event instead of a silent drop.
-                    tracing::error!(error = %e, "failed to serialize SSE chunk");
-                    Ok(Event::default()
-                        .event("error")
-                        .data(r#"{"error":{"message":"internal serialization error","type":"server_error","code":"internal_error"}}"#))
-                }
-            })
-        });
-        let done_stream = futures_util::stream::once(async move {
-            // Emit a terminal `error` SSE event (if any) before the standard
-            // `[DONE]` sentinel, so clients can distinguish clean finish
-            // from upstream failure.
-            let mut err = err_rx.await.ok().map(ApiError::for_running_stream);
-            let StreamTail {
-                finished,
-                usage_chunk,
-            } = std::mem::take(&mut *tail.lock().unwrap_or_else(|e| e.into_inner()));
-            // The client is still here, so a missing finish_reason means that
-            // the reply was cut short, whatever the backend says.
-            if err.is_none() && !finished {
-                err = Some(cut_short());
-            }
-
-            let usage = usage_chunk.as_ref().and_then(|c| c.usage.as_ref());
-            finish_stream(guard, prompt_tokens, usage, err.as_ref()).await;
-
-            if let Some(err) = err {
-                let body = err.openai_body().to_string();
-                return vec![Event::default().event("error").data(body)];
-            }
-            let mut events = Vec::with_capacity(2);
-            if include_usage
-                && let Some(data) = usage_chunk.and_then(|c| serde_json::to_string(&c).ok())
-            {
-                events.push(Event::default().data(data));
-            }
-            events.push(Event::default().data("[DONE]"));
-            events
-        });
-        let done_stream = futures_util::StreamExt::flat_map(done_stream, |events| {
-            futures_util::stream::iter(events.into_iter().map(Ok::<_, Infallible>))
-        });
-        let combined = stream.chain(done_stream);
-
-        Ok(Sse::new(combined)
-            .keep_alive(KeepAlive::default())
-            .into_response())
+        Ok(ChatOutcome::Stream(ChatStream {
+            early: early.into_iter(),
+            rx,
+            err_rx,
+            guard: Some(guard),
+            estimated_prompt_tokens: prompt_tokens,
+            finished: false,
+            usage_chunk: None,
+        }))
     } else {
         // Non-streaming: full instrumentation with InFlightGuard + lifecycle events.
         let guard = admin
@@ -507,9 +538,9 @@ pub async fn chat_completions(
                 )
                 .increment(1);
 
-                let mut response_headers = HeaderMap::new();
-                insert_trace_headers(&mut response_headers, &trace, &model_id);
-                Ok((response_headers, Json(response)).into_response())
+                let mut headers = HeaderMap::new();
+                insert_trace_headers(&mut headers, &trace, &model_id);
+                Ok(ChatOutcome::Full { response, headers })
             }
             Err(err) => {
                 metrics::counter!(
@@ -561,6 +592,51 @@ fn insert_trace_headers(out: &mut HeaderMap, trace: &RouteTrace, direct_id: &str
             HeaderValue::from(trace.fallback_count),
         );
     }
+}
+
+/// Write a reply as OpenAI chunks, ending in `[DONE]` or an `error` event.
+fn openai_sse(chat: ChatStream, include_usage: bool) -> axum::response::Response {
+    let state = (chat, FastSseChunkEncoder::new(), None);
+    let events = futures_util::stream::unfold(state, move |state| async move {
+        let (mut chat, mut encoder, done) = state;
+        if let Some(done) = done {
+            return Some((Ok::<_, Infallible>(done), (chat, encoder, None)));
+        }
+        let mut after = None;
+        let event = match chat.next().await? {
+            ChatEvent::Chunk(chunk) => match encoder.encode(&chunk) {
+                Ok(data) => Event::default().data(data),
+                Err(e) => {
+                    // Serialization failure is a bug in our own types; emit
+                    // a visible SSE `error` event instead of a silent drop.
+                    tracing::error!(error = %e, "failed to serialize SSE chunk");
+                    Event::default()
+                        .event("error")
+                        .data(r#"{"error":{"message":"internal serialization error","type":"server_error","code":"internal_error"}}"#)
+                }
+            },
+            ChatEvent::Failed(err) => Event::default()
+                .event("error")
+                .data(err.openai_body().to_string()),
+            ChatEvent::Finished { usage } => {
+                let done = Event::default().data("[DONE]");
+                match usage
+                    .filter(|_| include_usage)
+                    .and_then(|chunk| serde_json::to_string(&chunk).ok())
+                {
+                    Some(usage) => {
+                        after = Some(done);
+                        Event::default().data(usage)
+                    }
+                    None => done,
+                }
+            }
+        };
+        Some((Ok(event), (chat, encoder, after)))
+    });
+    Sse::new(events)
+        .keep_alive(KeepAlive::default())
+        .into_response()
 }
 
 const SSE_FAST_SUFFIX: &[u8] = br#"},"finish_reason":null}]}"#;
@@ -790,13 +866,13 @@ mod admin_emission_tests {
         .await
         .unwrap();
 
-        // Drain the SSE body so done_stream runs to completion.
+        // Drain the SSE body so the reply runs to completion.
         let mut body = resp.into_body();
         while let Some(frame) = body.frame().await {
             let _ = frame;
         }
 
-        // finalize runs inside done_stream, which the drain above awaited.
+        // finalize runs before the last event, which the drain above awaited.
         let events = admin.tracker.tail(10).await;
         assert!(
             events.len() >= 2,
