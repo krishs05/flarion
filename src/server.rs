@@ -19,6 +19,8 @@ use crate::engine::registry::BackendRegistry;
 pub struct ApiState {
     pub registry: Arc<BackendRegistry>,
     pub admin: Option<Arc<crate::admin::state::AdminState>>,
+    /// Most messages one request may have.
+    pub max_messages: usize,
 }
 
 impl axum::extract::FromRef<ApiState> for Arc<BackendRegistry> {
@@ -26,11 +28,6 @@ impl axum::extract::FromRef<ApiState> for Arc<BackendRegistry> {
         input.registry.clone()
     }
 }
-
-/// Maximum accepted JSON request body, in bytes. Chat completions shouldn't
-/// legitimately exceed this; large system prompts + context can reach a few
-/// hundred KB but 1 MiB is a comfortable ceiling that blocks obvious abuse.
-const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
 
 /// Build a CORS layer from server config. Three branches, in order:
 /// 1. Non-empty `cors_origins` → that allow-list verbatim, GET/POST/OPTIONS.
@@ -89,7 +86,8 @@ fn api_sub_router(
 }
 
 fn apply_shared_layers(app: Router, server_cfg: &ServerConfig) -> Router {
-    let app = app.layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES));
+    let max_body = server_cfg.max_request_mb.saturating_mul(1024 * 1024);
+    let app = app.layer(DefaultBodyLimit::max(max_body));
     let app = if server_cfg.api_keys.is_empty() {
         app
     } else {
@@ -115,6 +113,7 @@ pub fn create_router(
     let state = ApiState {
         registry,
         admin: None,
+        max_messages: server_cfg.max_messages,
     };
     apply_shared_layers(
         api_sub_router(state, metrics_cfg, metrics_handle),
@@ -132,6 +131,7 @@ pub fn create_router_with_admin(
     let state = ApiState {
         registry,
         admin: Some(admin_state.clone()),
+        max_messages: server_cfg.max_messages,
     };
     // Merge the admin router into the already-state-resolved API sub-router,
     // producing a single `Router<()>` before shared middleware is applied.

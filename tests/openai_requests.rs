@@ -232,7 +232,7 @@ async fn body_errors_use_the_openai_envelope() {
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert_eq!(body["error"]["type"], "invalid_request_error");
 
-    let (status, body) = send_raw(app(mock()), json, " ".repeat(2 << 20)).await;
+    let (status, body) = send_raw(app(mock()), json, " ".repeat(33 << 20)).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(body["error"]["type"], "invalid_request_error");
 }

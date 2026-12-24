@@ -12,12 +12,6 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::api::extract::ApiJson;
 use crate::api::types::{ChatCompletionChunk, ChatCompletionRequest, Usage};
 use crate::error::ApiError;
-
-/// Hard ceiling for `messages.len()`. The 1 MiB body limit already bounds
-/// total size but not per-message overhead (matcher eval, template expansion,
-/// tokenizer calls). 100 covers every legitimate chat history; attackers
-/// crafting thousands of 10-byte messages hit this first.
-const MAX_MESSAGES: usize = 100;
 use crate::metrics::{COMPLETION_TOKENS, PROMPT_TOKENS, REQUEST_DURATION_SECONDS, REQUESTS_TOTAL};
 use crate::routing::matchers::estimate_prompt_tokens;
 use crate::routing::trace::{REQUEST_HEADERS, RouteTrace, with_trace};
@@ -162,10 +156,11 @@ pub async fn chat_completions(
     if request.messages.is_empty() {
         return Err(ApiError::BadRequest("messages cannot be empty".to_string()));
     }
-    if request.messages.len() > MAX_MESSAGES {
+    if request.messages.len() > state.max_messages {
         return Err(ApiError::BadRequest(format!(
-            "too many messages: {} (max {MAX_MESSAGES})",
-            request.messages.len()
+            "too many messages: {} (max {}, set by [server].max_messages)",
+            request.messages.len(),
+            state.max_messages
         )));
     }
     // Clamp max_tokens silently — matches OpenAI behavior. Each backend
@@ -650,6 +645,7 @@ mod admin_emission_tests {
         let state = crate::server::ApiState {
             registry: registry.clone(),
             admin: Some(admin.clone()),
+            max_messages: 100,
         };
         let _resp = chat_completions(
             State(state),
@@ -685,6 +681,7 @@ mod admin_emission_tests {
         let state = crate::server::ApiState {
             registry,
             admin: None,
+            max_messages: 100,
         };
         let _resp = chat_completions(
             State(state),
@@ -720,6 +717,7 @@ mod admin_emission_tests {
         let state = crate::server::ApiState {
             registry: registry.clone(),
             admin: Some(admin.clone()),
+            max_messages: 100,
         };
         let resp = chat_completions(
             State(state),

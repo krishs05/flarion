@@ -24,19 +24,22 @@ fn registry_with_one(id: &str) -> Arc<BackendRegistry> {
     Arc::new(r)
 }
 
-// ── 413: Request body exceeds the 1 MiB DefaultBodyLimit ──────────────────
+// ── 413: Request body exceeds [server].max_request_mb ─────────────────────
 
 #[tokio::test]
 async fn oversized_body_returns_413() {
     let registry = registry_with_one("m");
     let app = create_router(
         registry,
-        &ServerConfig::default(),
+        &ServerConfig {
+            max_request_mb: 1,
+            ..ServerConfig::default()
+        },
         &MetricsConfig::default(),
         None,
     );
 
-    // 2 MiB of pad. Must exceed MAX_REQUEST_BODY_BYTES = 1 MiB in server.rs.
+    // 2 MiB of pad against a limit of 1 MiB.
     let big_content = "a".repeat(2 * 1024 * 1024);
     let body = serde_json::json!({
         "model": "m",
@@ -146,14 +149,17 @@ async fn empty_messages_returns_400() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
 
-// ── 400 when messages.len() > MAX_MESSAGES ────────────────────────────────
+// ── 400 when there are more than [server].max_messages ────────────────────
 
 #[tokio::test]
 async fn too_many_messages_returns_400() {
     let registry = registry_with_one("m");
     let app = create_router(
         registry,
-        &ServerConfig::default(),
+        &ServerConfig {
+            max_messages: 100,
+            ..ServerConfig::default()
+        },
         &MetricsConfig::default(),
         None,
     );
@@ -186,6 +192,34 @@ async fn too_many_messages_returns_400() {
         body_str.contains("too many messages"),
         "expected message-count error, got: {body_str}"
     );
+    assert!(body_str.contains("max_messages"), "{body_str}");
+}
+
+#[tokio::test]
+async fn long_agent_sessions_pass_with_default_limits() {
+    let messages: Vec<_> = (0..500)
+        .map(
+            |i| serde_json::json!({"role": "user", "content": format!("{i} {}", "x".repeat(8192))}),
+        )
+        .collect();
+    let body = serde_json::json!({"model": "m", "messages": messages}).to_string();
+    assert!(body.len() > 3 << 20, "well above the former 1 MiB limit");
+    let app = create_router(
+        registry_with_one("m"),
+        &ServerConfig::default(),
+        &MetricsConfig::default(),
+        None,
+    );
+    let resp = app
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 // ── max_tokens silently clamped (doesn't 400, request still succeeds) ─────

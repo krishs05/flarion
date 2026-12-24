@@ -187,6 +187,13 @@ pub struct ServerConfig {
     /// Default false to block SSRF via mis-set env vars.
     #[serde(default)]
     pub allow_plaintext_upstream: bool,
+    /// Most messages one request may have (default 10000).
+    #[serde(default = "default_max_messages")]
+    pub max_messages: usize,
+    /// Largest request body in MiB (default 32). On a public address this also
+    /// bounds the memory one request can take.
+    #[serde(default = "default_max_request_mb")]
+    pub max_request_mb: usize,
     /// VRAM budget for local models. `"auto"` queries NVML and subtracts
     /// `vram_budget_headroom_mb`. An integer is used verbatim; `0` disables
     /// scheduling.
@@ -226,6 +233,14 @@ pub struct ServerConfig {
     pub saved_state_max_mb: u64,
 }
 
+fn default_max_messages() -> usize {
+    10_000
+}
+
+fn default_max_request_mb() -> usize {
+    32
+}
+
 fn default_suspend_min_run_secs() -> u64 {
     10
 }
@@ -244,6 +259,8 @@ impl Default for ServerConfig {
             allow_unauthenticated: false,
             cors_origins: Vec::new(),
             allow_plaintext_upstream: false,
+            max_messages: default_max_messages(),
+            max_request_mb: default_max_request_mb(),
             vram_budget_mb: VramBudgetSetting::Fixed(0),
             vram_budget_headroom_mb: default_vram_headroom_mb(),
             vram_budget_overrides: std::collections::HashMap::new(),
@@ -772,6 +789,14 @@ impl FlarionConfig {
                 "shutdown_grace_secs exceeds 3600; clamping to 3600"
             );
             self.server.shutdown_grace_secs = 3600;
+        }
+        for (key, value) in [
+            ("max_messages", self.server.max_messages),
+            ("max_request_mb", self.server.max_request_mb),
+        ] {
+            if value == 0 {
+                return Err(ConfigError::LimitIsZero { key });
+            }
         }
 
         if self.models.is_empty() {
@@ -1318,6 +1343,9 @@ pub enum ConfigError {
 
     #[error("[server].cors_origins entry '{origin}' is not a valid URL")]
     InvalidCorsOrigin { origin: String },
+
+    #[error("[server].{key} must be at least 1")]
+    LimitIsZero { key: &'static str },
 
     #[error(
         "server is binding to a public address ({host}) without authentication; set [server].api_keys = [...] or [server].allow_unauthenticated = true to start anyway"
@@ -2657,6 +2685,21 @@ max_tokens_cap = 16384
         };
         assert!(config.validate().is_ok());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn request_limits_have_defaults_and_must_be_positive() {
+        let server: ServerConfig = toml::from_str("").unwrap();
+        assert_eq!((server.max_messages, server.max_request_mb), (10_000, 32));
+        for key in ["max_messages", "max_request_mb"] {
+            let mut cfg = FlarionConfig {
+                server: toml::from_str(&format!("{key} = 0")).unwrap(),
+                models: vec![cloud_cfg("c", BackendType::Openai, Some("sk-test"))],
+                ..FlarionConfig::default()
+            };
+            let err = cfg.validate().unwrap_err().to_string();
+            assert_eq!(err, format!("[server].{key} must be at least 1"));
+        }
     }
 
     #[test]

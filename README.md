@@ -376,6 +376,16 @@ enabled = true
 bind    = "127.0.0.1:9091"
 ```
 
+### Request limits
+
+```toml
+[server]
+max_messages   = 10000   # default
+max_request_mb = 32      # default, per request body
+```
+
+Long agent sessions need this much room. On a public address `max_request_mb` also bounds the memory that a single request can take, so lower it if your clients send less.
+
 ### Per-model request caps
 
 Each `[[models]]` entry can override the global 8192 `max_tokens` ceiling:
