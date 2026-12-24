@@ -26,6 +26,7 @@ All notable changes to Flarion. Format loosely follows [Keep a Changelog](https:
 - llama-cpp-2 0.1.161.
 - Cloud models get `temperature`, `top_p` and a token limit only if the client set them, or `max_tokens_cap` if the operator did. The filled-in defaults made newer OpenAI and Anthropic models refuse every request. `api.openai.com` gets the limit as `max_completion_tokens`.
 - A provider's 400, 404, 413 and 422 reach the client as such, and a 429 as 429 with `Retry-After`. They were 500 and 502.
+- `top_k` is passed on to Anthropic models. It was dropped without a word.
 - Routes try the next target after any provider 4xx. A refused API key is logged as a warning.
 - Parameters that cannot be honored get a `400` instead of being ignored. Malformed JSON bodies get an OpenAI-style error body.
 

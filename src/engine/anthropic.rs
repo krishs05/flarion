@@ -135,6 +135,8 @@ struct AnthropicRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    top_k: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     stop_sequences: Option<Vec<String>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     stream: bool,
@@ -279,6 +281,9 @@ fn to_anthropic_request(
                     }),
                 }
             }
+            // What is left of a turn that only had reasoning. Anthropic refuses
+            // empty turns, and joins the user turns around it.
+            "assistant" if m.content.trim().is_empty() && m.tool_calls.is_empty() => {}
             other => messages.push(AnthropicMessage {
                 role: other.to_string(),
                 content: if m.tool_calls.is_empty() {
@@ -321,6 +326,8 @@ fn to_anthropic_request(
         max_tokens: req.max_tokens,
         temperature,
         top_p,
+        // 0 and less mean "off", which is what Anthropic does without it.
+        top_k: req.top_k.filter(|k| *k > 0),
         stop_sequences: if req.stop.is_empty() {
             None
         } else {
@@ -807,6 +814,18 @@ mod tests {
             translated.stop_sequences,
             Some(vec!["END".to_string(), "STOP".to_string()])
         );
+    }
+
+    #[test]
+    fn top_k_is_sent_unless_it_means_off() {
+        for (top_k, sent) in [(None, None), (Some(0), None), (Some(40), Some(40))] {
+            let req = ChatCompletionRequest {
+                top_k,
+                ..make_req(vec![("user", "Hi")])
+            };
+            let body = to_anthropic_request(&req, "x", false).unwrap();
+            assert_eq!(body.top_k, sent);
+        }
     }
 
     #[test]

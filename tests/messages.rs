@@ -260,7 +260,12 @@ async fn bad_requests_get_the_anthropic_envelope() {
             "not_found_error",
             "'x' not found",
         ),
-        (" ".repeat(33 << 20), 413, "request_too_large", ""),
+        (
+            " ".repeat(33 << 20),
+            413,
+            "request_too_large",
+            "max_request_mb",
+        ),
     ] {
         let (got, got_kind, message) = refused(app(mock()), post("/v1/messages", &[], body)).await;
         assert_eq!((got, got_kind.as_str()), (status, kind), "{message}");
@@ -464,11 +469,14 @@ impl std::io::Write for LogBuffer {
 #[tokio::test]
 async fn cloud_targets_get_the_billing_line_only_if_it_is_theirs() {
     let line = "x-anthropic-billing-header: cc_version=1; cc_entrypoint=x;";
-    let extra = json!({"system": [{"type": "text", "text": line}, {"type": "text", "text": "Be brief."}],
+    let extra = json!({"top_k": 7,
+        "system": [{"type": "text", "text": line}, {"type": "text", "text": "Be brief."}],
         "messages": [
             {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "f", "input": {"p": 1}}]},
             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "one"},
-                {"type": "text", "text": "and?"}]}],
+                {"type": "text", "text": "and?"}]},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "hm", "signature": ""}]},
+            {"role": "user", "content": "go on"}],
         "tools": [{"name": "f", "input_schema": {"type": "object"}}],
         "tool_choice": {"type": "auto", "disable_parallel_tool_use": true}});
     let config = |kind: &str, url: &str| -> ModelConfig {
@@ -514,8 +522,12 @@ async fn cloud_targets_get_the_billing_line_only_if_it_is_theirs() {
             {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "a", "content": "one"}]},
             {"role": "user", "content": "and?"},
+            // Anthropic refuses an empty turn, which is all that is left of
+            // one with nothing but thinking.
+            {"role": "user", "content": "go on"},
         ])
     );
+    assert_eq!(sent[0]["top_k"], 7);
     assert_eq!(
         sent[0]["tool_choice"],
         json!({"type": "auto", "disable_parallel_tool_use": true})

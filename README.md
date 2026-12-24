@@ -326,7 +326,7 @@ Coding agents need more than the defaults:
 
 Not supported: images and documents, server tools such as web search, and `/v1/messages/count_tokens` (404). Other fields are ignored, among them `thinking`, `cache_control` and `output_config` with its structured outputs. A reply that opens with `<think>` text gets a `thinking` block.
 
-**Anthropic models.** Requests to a `backend = "anthropic"` model are translated as well, so prompt caching, thinking and beta features are lost and long sessions cost more than a direct connection. Flarion logs one warning per model.
+**Anthropic models.** Requests to a `backend = "anthropic"` model are translated as well, so prompt caching, thinking and beta features are lost and long sessions cost more than a direct connection. Assistant turns that hold nothing but thinking are left out. Flarion logs one warning per model.
 
 ## Streaming
 
