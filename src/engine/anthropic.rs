@@ -271,13 +271,20 @@ fn to_anthropic_request(
         }
     }
 
+    let temperature = (!req.defaulted.temperature).then_some(req.temperature);
+    let mut top_p = (!req.defaulted.top_p).then_some(req.top_p);
+    // Current models refuse requests that set both.
+    if temperature.is_some() && top_p.take().is_some() {
+        tracing::debug!(model = %req.model, "temperature and top_p both set, sending temperature only");
+    }
+
     Ok(AnthropicRequest {
         model: upstream_model.to_string(),
         messages,
         system,
         max_tokens: req.max_tokens,
-        temperature: Some(req.temperature),
-        top_p: Some(req.top_p),
+        temperature,
+        top_p,
         stop_sequences: if req.stop.is_empty() {
             None
         } else {

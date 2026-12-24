@@ -14,6 +14,7 @@ use flarion::engine::testing::MockBackend;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
 fn app(backend: Arc<dyn InferenceBackend>) -> axum::Router {
     let mut registry = BackendRegistry::new();
@@ -140,6 +141,21 @@ fn a_request_survives_its_own_serialization() {
     let back: ChatCompletionRequest =
         serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
     assert_eq!(format!("{req:?}"), format!("{back:?}"));
+
+    let full = json!({
+        "stream": true, "temperature": 0.5, "top_p": 0.25, "max_tokens": 7, "top_k": 3,
+        "min_p": 0.5, "repeat_penalty": 1.5, "presence_penalty": 0.5, "parallel_tool_calls": true,
+        "response_format": {"type": "json_object"}, "stream_options": {"include_usage": true},
+        "tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "auto",
+    });
+    let sent = serde_json::to_value(parse(full.clone()).unwrap()).unwrap();
+    for (key, value) in full.as_object().unwrap() {
+        assert_eq!(&sent[key], value, "{key}");
+    }
+    assert_eq!(
+        parse(json!({})).map(|r| serde_json::to_value(r).unwrap()),
+        Ok(json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": false}))
+    );
 }
 
 #[test]
@@ -280,4 +296,89 @@ async fn anthropic_refuses_parameters_it_would_drop() {
     ] {
         assert_rejected(send(backend(), extra).await, needle);
     }
+}
+
+fn cloud(kind: &str, url: &str, extra: &str) -> Arc<dyn InferenceBackend> {
+    use flarion::engine::{anthropic::AnthropicBackend, openai::OpenAICompatibleBackend};
+    let cfg = model_config(&format!(
+        "id = 'mock'\nbackend = '{kind}'\napi_key = 'k'\nbase_url = '{url}'\n{extra}\n"
+    ));
+    match kind {
+        "anthropic" => Arc::new(AnthropicBackend::new(&cfg).unwrap()),
+        "groq" => Arc::new(OpenAICompatibleBackend::new(&cfg, "groq").unwrap()),
+        _ => Arc::new(OpenAICompatibleBackend::new(&cfg, "openai").unwrap()),
+    }
+}
+
+async fn upstream(response: ResponseTemplate) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(response)
+        .mount(&server)
+        .await;
+    server
+}
+
+/// The body a cloud backend sends upstream for a request with `extra` fields.
+async fn sent_upstream(kind: &str, config: &str, extra: Value) -> Value {
+    let server = upstream(ResponseTemplate::new(500)).await;
+    send(cloud(kind, &server.uri(), config), extra).await;
+    server.received_requests().await.unwrap()[0]
+        .body_json()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cloud_models_get_only_what_the_client_set() {
+    let nulls = json!({"temperature": null, "top_p": null, "max_tokens": null,
+        "max_completion_tokens": null});
+    let sampling = [
+        "temperature",
+        "top_p",
+        "max_tokens",
+        "max_completion_tokens",
+    ];
+    for kind in ["openai", "groq"] {
+        for extra in [json!({}), nulls.clone(), json!({"stream": true})] {
+            let body = sent_upstream(kind, "", extra).await;
+            for field in sampling {
+                assert!(body.get(field).is_none(), "{kind} got {field}: {body}");
+            }
+        }
+        let set = json!({"temperature": 0.25, "top_p": 0.5, "max_tokens": 77});
+        let body = sent_upstream(kind, "", set).await;
+        assert_eq!(body["temperature"], 0.25);
+        assert_eq!(body["top_p"], 0.5);
+        // The test server is not api.openai.com, so the old name.
+        assert_eq!(body["max_tokens"], 77);
+
+        let cap = "max_tokens_cap = 1000";
+        let max =
+            |extra| async move { sent_upstream(kind, cap, extra).await["max_tokens"].clone() };
+        assert_eq!(max(json!({})).await, 1000, "the operator's limit holds");
+        assert_eq!(max(json!({"max_tokens": 5})).await, 5);
+        assert_eq!(max(json!({"max_tokens": 5000})).await, 1000);
+    }
+}
+
+#[tokio::test]
+async fn anthropic_gets_max_tokens_and_at_most_one_sampling_value() {
+    let sent = |extra| async move {
+        let body = sent_upstream("anthropic", "", extra).await;
+        (
+            body.get("temperature").cloned(),
+            body.get("top_p").cloned(),
+            body["max_tokens"].clone(),
+        )
+    };
+    let (t, p) = (json!(0.25), json!(0.5));
+    assert_eq!(sent(json!({})).await, (None, None, json!(2048)));
+    assert_eq!(
+        sent(json!({"top_p": p, "max_tokens": 9})).await,
+        (None, Some(p.clone()), json!(9))
+    );
+    assert_eq!(
+        sent(json!({"temperature": t, "top_p": p})).await,
+        (Some(t), None, json!(2048))
+    );
 }

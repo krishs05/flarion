@@ -23,6 +23,7 @@ All notable changes to Flarion. Format loosely follows [Keep a Changelog](https:
 - Requests without a `seed` use a random one instead of 0.
 - Chat templates render through a Jinja engine and always get exactly one BOS token.
 - llama-cpp-2 0.1.161.
+- Cloud models get `temperature`, `top_p` and a token limit only if the client set them, or `max_tokens_cap` if the operator did. The filled-in defaults made newer OpenAI and Anthropic models refuse every request. `api.openai.com` gets the limit as `max_completion_tokens`.
 - Parameters that cannot be honored get a `400` instead of being ignored. Malformed JSON bodies get an OpenAI-style error body.
 
 ### Fixed

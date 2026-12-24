@@ -157,6 +157,8 @@ upstream_model = "claude-sonnet-4-5-20250929"
 
 Clients see only the local `id`. Each request's `model` field selects which configured backend serves it.
 
+**Sampling values.** `temperature`, `top_p` and the token limit go upstream only if the client set them, because some newer models refuse any value. If the client sets no limit, an explicit `max_tokens_cap` is sent instead, so it still bounds the cost. Anthropic requires a limit (2048 when the client gives none) and gets `temperature` alone when a client sets both `temperature` and `top_p`. The limit is called `max_completion_tokens` for `api.openai.com` and `max_tokens` everywhere else.
+
 ## Smart Routing
 
 A **route** is a client-facing model id that resolves to one of several backends based on request shape, with ordered fallback on failure:

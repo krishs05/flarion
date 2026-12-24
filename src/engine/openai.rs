@@ -20,9 +20,14 @@ const GROQ_DEFAULT_BASE_URL: &str = "https://api.groq.com/openai/v1";
 struct OpenAIRequest<'a> {
     model: &'a str,
     messages: &'a [ChatMessage],
-    temperature: f32,
-    top_p: f32,
-    max_tokens: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_p: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_completion_tokens: Option<u32>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop: Option<&'a [String]>,
@@ -51,7 +56,16 @@ pub struct OpenAICompatibleBackend {
     base_url: String,
     api_key: String,
     client: reqwest::Client,
-    max_tokens_cap: u32,
+    /// The operator's limit, if the config has one.
+    max_tokens_cap: Option<u32>,
+    /// OpenAI's newer models refuse `max_tokens`; most compatible servers know
+    /// only that name.
+    renamed_max_tokens: bool,
+}
+
+fn uses_max_completion_tokens(provider: &str, base_url: &str) -> bool {
+    provider == "openai"
+        && url::Url::parse(base_url).is_ok_and(|u| u.host_str() == Some("api.openai.com"))
 }
 
 impl OpenAICompatibleBackend {
@@ -82,16 +96,15 @@ impl OpenAICompatibleBackend {
                 EngineError::ModelLoadFailed(format!("reqwest client build failed: {e}"))
             })?;
 
-        let max_tokens_cap = cfg.max_tokens_cap.unwrap_or(8192);
-
         Ok(Self {
             id: cfg.id.clone(),
             upstream_model,
             provider_name: provider,
+            renamed_max_tokens: uses_max_completion_tokens(provider, &base_url),
             base_url,
             api_key,
             client,
-            max_tokens_cap,
+            max_tokens_cap: cfg.max_tokens_cap,
         })
     }
 
@@ -105,12 +118,21 @@ impl OpenAICompatibleBackend {
         stream: bool,
     ) -> OpenAIRequest<'a> {
         let has_tools = !request.tools.is_empty();
+        let defaulted = request.defaulted;
+        // Without a client limit the provider's own applies, unless the
+        // operator set one to bound the cost.
+        let limit = if defaulted.max_tokens {
+            self.max_tokens_cap
+        } else {
+            Some(request.max_tokens)
+        };
         OpenAIRequest {
             model: &self.upstream_model,
             messages: &request.messages,
-            temperature: request.temperature,
-            top_p: request.top_p,
-            max_tokens: request.max_tokens,
+            temperature: (!defaulted.temperature).then_some(request.temperature),
+            top_p: (!defaulted.top_p).then_some(request.top_p),
+            max_tokens: limit.filter(|_| !self.renamed_max_tokens),
+            max_completion_tokens: limit.filter(|_| self.renamed_max_tokens),
             stream,
             stop: if request.stop.is_empty() {
                 None
@@ -327,7 +349,7 @@ impl InferenceBackend for OpenAICompatibleBackend {
     }
 
     fn max_tokens_cap(&self) -> u32 {
-        self.max_tokens_cap
+        self.max_tokens_cap.unwrap_or(8192)
     }
 }
 
@@ -463,6 +485,35 @@ mod tests {
         .unwrap();
         assert_eq!(backend.provider(), "openai");
         assert_eq!(backend.model_info().provider, "openai");
+    }
+
+    #[test]
+    fn only_openai_itself_gets_max_completion_tokens() {
+        for (provider, url, renamed) in [
+            ("openai", OPENAI_DEFAULT_BASE_URL, true),
+            ("openai", "https://API.OpenAI.com/v1/", true),
+            ("openai", "https://openrouter.ai/api/v1", false),
+            ("openai", "http://127.0.0.1:8000/v1", false),
+            ("openai", "https://api.openai.com.example.test/v1", false),
+            ("groq", GROQ_DEFAULT_BASE_URL, false),
+            ("groq", OPENAI_DEFAULT_BASE_URL, false),
+        ] {
+            let mut c = cfg("m", crate::config::BackendType::Openai, Some("k"));
+            c.base_url = Some(url.into());
+            let backend = OpenAICompatibleBackend::new(&c, provider).unwrap();
+            let request = ChatCompletionRequest {
+                max_tokens: 5,
+                ..Default::default()
+            };
+            let body = serde_json::to_value(backend.build_body(&request, false)).unwrap();
+            let (used, unused) = if renamed {
+                ("max_completion_tokens", "max_tokens")
+            } else {
+                ("max_tokens", "max_completion_tokens")
+            };
+            assert_eq!(body[used], 5, "{provider} {url}");
+            assert!(body.get(unused).is_none(), "{provider} {url}");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 /// A validated chat request with defaults applied. Clients send the looser
 /// [`RawChatRequest`] form.
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone)]
 #[serde(try_from = "RawChatRequest")]
 pub struct ChatCompletionRequest {
     pub model: String,
@@ -17,18 +17,70 @@ pub struct ChatCompletionRequest {
     pub top_k: Option<i32>,
     pub min_p: Option<f32>,
     pub repeat_penalty: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency_penalty: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub presence_penalty: Option<f32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<StreamOptions>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Tool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
+    /// Which of the values above the client left out.
+    pub defaulted: Defaulted,
+}
+
+/// Values that Flarion filled in because the client sent none. Some cloud
+/// models refuse any value for these, so cloud backends leave them out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Defaulted {
+    pub temperature: bool,
+    pub top_p: bool,
+    pub max_tokens: bool,
+}
+
+/// Writes what the client set and nothing else, so that a forwarded request
+/// means the same at the other end.
+impl Serialize for ChatCompletionRequest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("model", &self.model)?;
+        map.serialize_entry("messages", &self.messages)?;
+        map.serialize_entry("stream", &self.stream)?;
+        if !self.defaulted.temperature {
+            map.serialize_entry("temperature", &self.temperature)?;
+        }
+        if !self.defaulted.top_p {
+            map.serialize_entry("top_p", &self.top_p)?;
+        }
+        if !self.defaulted.max_tokens {
+            map.serialize_entry("max_tokens", &self.max_tokens)?;
+        }
+        if !self.stop.is_empty() {
+            map.serialize_entry("stop", &self.stop)?;
+        }
+        if !self.tools.is_empty() {
+            map.serialize_entry("tools", &self.tools)?;
+        }
+        macro_rules! if_set {
+            ($($field:ident),*) => {$(
+                if let Some(value) = &self.$field {
+                    map.serialize_entry(stringify!($field), value)?;
+                }
+            )*};
+        }
+        if_set!(
+            seed,
+            response_format,
+            top_k,
+            min_p,
+            repeat_penalty,
+            frequency_penalty,
+            presence_penalty,
+            stream_options,
+            tool_choice,
+            parallel_tool_calls
+        );
+        map.end()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy)]
@@ -83,6 +135,7 @@ impl Default for ChatCompletionRequest {
             tools: Vec::new(),
             tool_choice: None,
             parallel_tool_calls: None,
+            defaulted: Defaulted::default(),
         }
     }
 }
@@ -172,6 +225,12 @@ impl TryFrom<RawChatRequest> for ChatCompletionRequest {
         }
 
         let defaults = Self::default();
+        let max_tokens = raw.max_completion_tokens.or(raw.max_tokens);
+        let defaulted = Defaulted {
+            temperature: raw.temperature.is_none(),
+            top_p: raw.top_p.is_none(),
+            max_tokens: max_tokens.is_none(),
+        };
         let mut stop = match raw.stop {
             None => Vec::new(),
             Some(StopSequences::One(s)) => vec![s],
@@ -186,10 +245,7 @@ impl TryFrom<RawChatRequest> for ChatCompletionRequest {
             stream: raw.stream.unwrap_or(defaults.stream),
             temperature: raw.temperature.unwrap_or(defaults.temperature),
             top_p: raw.top_p.unwrap_or(defaults.top_p),
-            max_tokens: raw
-                .max_completion_tokens
-                .or(raw.max_tokens)
-                .unwrap_or(defaults.max_tokens),
+            max_tokens: max_tokens.unwrap_or(defaults.max_tokens),
             stop,
             // Samplers take 32 bits. Truncating keeps equal seeds equal.
             seed: raw.seed.map(|s| s as u32),
@@ -203,6 +259,7 @@ impl TryFrom<RawChatRequest> for ChatCompletionRequest {
             tools,
             tool_choice: raw.tool_choice,
             parallel_tool_calls: raw.parallel_tool_calls,
+            defaulted,
         })
     }
 }

@@ -125,6 +125,11 @@ pub async fn run(args: ChatArgs) -> anyhow::Result<()> {
         top_k: None,
         min_p: None,
         repeat_penalty: None,
+        defaulted: crate::api::types::Defaulted {
+            temperature: true,
+            top_p: true,
+            max_tokens: false,
+        },
         ..Default::default()
     };
 
