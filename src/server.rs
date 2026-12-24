@@ -59,8 +59,8 @@ fn build_cors_layer(server: &ServerConfig) -> CorsLayer {
 
 /// Build the API sub-router with state already resolved to `Router<()>`.
 ///
-/// Mounts `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/messages`, and — when
-/// `metrics_cfg` says so — the metrics endpoint on the main listener.
+/// Mounts `/health`, `/v1/models`, `/v1/chat/completions`, `/v1/messages`, and, when
+/// `metrics_cfg` says so, the metrics endpoint on the main listener.
 /// Returning `Router<()>` lets callers merge additional routers (e.g. admin)
 /// before adding shared middleware layers.
 fn api_sub_router(

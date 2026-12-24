@@ -60,7 +60,7 @@ struct InFlightStreamGuard {
 }
 
 impl InFlightStreamGuard {
-    /// Called at the end of the reply — disarms, decrements the
+    /// Called at the end of the reply: disarms, decrements the
     /// counter, emits `Completed`, or `Failed` when there is an `err_reason`.
     async fn finalize(mut self, usage: Option<&Usage>, err_reason: Option<String>) {
         self.armed = false;
@@ -209,7 +209,7 @@ async fn finish_stream(
         )
         .record(usage.completion_tokens as f64);
     }
-    // Admin lifecycle event — disarms guard, decrements counter, records event.
+    // Admin lifecycle event: disarms guard, decrements counter, records event.
     guard.finalize(usage, err.map(ToString::to_string)).await;
 }
 
@@ -380,7 +380,7 @@ pub(crate) async fn run_chat(
 
     if is_stream {
         // Streaming: the status line may go out before a target has answered,
-        // so the X-Flarion-* trace headers are not set — the routing trace is
+        // so the X-Flarion-* trace headers are not set. The routing trace is
         // only surfaced via server logs and metrics emitted by RoutedBackend.
 
         if let Some(admin) = admin.as_ref() {
