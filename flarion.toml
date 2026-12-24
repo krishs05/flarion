@@ -6,10 +6,10 @@ port = 8080
 # /health is always public. Use ${ENV_VAR} interpolation to keep secrets out of the file.
 # api_keys = ["${FLARION_KEY_DEV}", "${FLARION_KEY_TEAM}"]
 
-# Limits per request: number of messages, and body size in MiB. On a public
-# address the body limit also bounds the memory one request can take.
+# Limits per request: number of messages, and body size in MiB. A large body
+# blocks a local model while it is tokenized, and it takes memory.
 # max_messages = 10000   # default
-# max_request_mb = 32    # default
+# max_request_mb = 4     # default
 
 # Graceful shutdown budget in seconds. In-flight inferences get this long
 # to finish after SIGTERM/Ctrl+C before worker threads are abandoned and

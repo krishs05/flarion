@@ -190,8 +190,8 @@ pub struct ServerConfig {
     /// Most messages one request may have (default 10000).
     #[serde(default = "default_max_messages")]
     pub max_messages: usize,
-    /// Largest request body in MiB (default 32). On a public address this also
-    /// bounds the memory one request can take.
+    /// Largest request body in MiB (default 4). A local model tokenizes a whole
+    /// prompt before it can refuse it, and other requests wait meanwhile.
     #[serde(default = "default_max_request_mb")]
     pub max_request_mb: usize,
     /// VRAM budget for local models. `"auto"` queries NVML and subtracts
@@ -238,7 +238,7 @@ fn default_max_messages() -> usize {
 }
 
 fn default_max_request_mb() -> usize {
-    32
+    4
 }
 
 fn default_suspend_min_run_secs() -> u64 {
@@ -2690,7 +2690,7 @@ max_tokens_cap = 16384
     #[test]
     fn request_limits_have_defaults_and_must_be_positive() {
         let server: ServerConfig = toml::from_str("").unwrap();
-        assert_eq!((server.max_messages, server.max_request_mb), (10_000, 32));
+        assert_eq!((server.max_messages, server.max_request_mb), (10_000, 4));
         for key in ["max_messages", "max_request_mb"] {
             let mut cfg = FlarionConfig {
                 server: toml::from_str(&format!("{key} = 0")).unwrap(),

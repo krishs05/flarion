@@ -409,10 +409,13 @@ bind    = "127.0.0.1:9091"
 ```toml
 [server]
 max_messages   = 10000   # default
-max_request_mb = 32      # default, per request body
+max_request_mb = 4       # default, per request body
 ```
 
-Long agent sessions need this much room. On a public address `max_request_mb` also bounds the memory that a single request can take, so lower it if your clients send less.
+Long agent sessions fit into this. Raise `max_request_mb` only if your clients need it:
+
+- A local model tokenizes the whole prompt before it can tell that it is too long, and all other requests to that model wait meanwhile. On 4 CPU cores a prompt of 4 MB took 1.7 seconds, or 6.5 with unusual text such as one repeated letter. With a limit of 32 it was up to 37 seconds. If this takes longer than half a second, a streaming client gets the error as an event in the stream instead of a `400`.
+- On a public address the limit also bounds the memory of one request. Most need a few times the size of their body, but JSON made of tiny values can need about 70 times as much, or 270 MB at the default.
 
 ### Per-model request caps
 

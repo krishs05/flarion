@@ -1,6 +1,7 @@
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request};
+use axum::http::StatusCode;
 use serde::de::DeserializeOwned;
 
 use crate::error::ApiError;
@@ -36,7 +37,12 @@ fn to_api_error(rejection: &JsonRejection) -> ApiError {
         JsonRejection::JsonSyntaxError(_) => ApiError::BadRequest(text),
         _ => ApiError::BodyRejected {
             status: rejection.status(),
-            message: text,
+            message: match rejection.status() {
+                StatusCode::PAYLOAD_TOO_LARGE => {
+                    "the request body is larger than [server].max_request_mb allows".into()
+                }
+                _ => text,
+            },
         },
     }
 }
