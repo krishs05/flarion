@@ -508,6 +508,24 @@ cargo build --release --features cpu-dispatch
 
 It builds llama.cpp's CPU code once per instruction set and picks the best one at startup, so the same build runs on old and new CPUs. The binary then needs the `libggml*` and `libllama*` files next to it: copy them along when you deploy, and do not use `cargo install`. Tested on Linux only.
 
+### Patched AMX kernels
+
+Builds from this repository compile llama.cpp with a changed copy of one file, `ggml-cpu/amx/mmq.cpp`. It reads weights ahead of time, which makes replies faster on CPUs with AMX, and fixes a crash when a hybrid model such as LFM2 answers two requests at once. On other CPUs nothing changes. `patches/llama.cpp/` holds the copy, the readable diff (`amx-mmq.patch`) and the CMake script that swaps the file in. `.cargo/config.toml` passes that script to CMake, so the crate in the cargo registry stays as it is.
+
+- **After updating from an older checkout**, cargo does not notice that llama.cpp needs a rebuild. Run `cargo clean --release -p llama-cpp-sys-2` once (without `--release` for debug builds). `cpu-dispatch` builds for x86-64 Linux warn `AMX patch missing` when this was forgotten.
+- **Without the patch**: `cargo install --git`, builds started outside the repository, CMake older than 3.19 and builds with your own `CMAKE_PROJECT_INCLUDE` get the original file. They still work, except `cpu-dispatch` with Rust 1.100 or newer: there the script also creates a directory that `llama-cpp-sys-2` expects and cargo no longer makes.
+- **New `llama-cpp-sys-2` version**: the build stops with `llama.cpp changed, renew patches/llama.cpp` if the original file is a different one. Then, from the repository root:
+
+  ```bash
+  orig=$(ls ~/.cargo/registry/src/*/llama-cpp-sys-2-NEW_VERSION/llama.cpp/ggml/src/ggml-cpu/amx/mmq.cpp)
+  patch -o patches/llama.cpp/mmq.cpp "$orig" patches/llama.cpp/amx-mmq.patch   # resolve rejects by hand
+  diff -u --label a/ggml/src/ggml-cpu/amx/mmq.cpp --label b/ggml/src/ggml-cpu/amx/mmq.cpp \
+      "$orig" patches/llama.cpp/mmq.cpp > patches/llama.cpp/amx-mmq.patch
+  sha256sum "$orig"   # goes into FLARION_MMQ_SHA256 in overlay.cmake
+  ```
+
+  Raise `GGML_FLARION_PATCH` in `.cargo/config.toml` as well, also after any other change in `patches/llama.cpp/`: that makes cargo rebuild llama.cpp.
+
 ### GPU Support
 
 ```bash
