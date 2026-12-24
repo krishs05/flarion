@@ -512,7 +512,8 @@ It builds llama.cpp's CPU code once per instruction set and picks the best one a
 
 Builds from this repository compile llama.cpp with a changed copy of one file, `ggml-cpu/amx/mmq.cpp`. It reads weights ahead of time, which makes replies faster on CPUs with AMX, and fixes a crash when a hybrid model such as LFM2 answers two requests at once. On other CPUs nothing changes. `patches/llama.cpp/` holds the copy, the readable diff (`amx-mmq.patch`) and the CMake script that swaps the file in. `.cargo/config.toml` passes that script to CMake, so the crate in the cargo registry stays as it is.
 
-- **After updating from an older checkout**, cargo does not notice that llama.cpp needs a rebuild. Run `cargo clean --release -p llama-cpp-sys-2` once (without `--release` for debug builds). `cpu-dispatch` builds for x86-64 Linux warn `AMX patch missing` when this was forgotten.
+- **After updating from an older checkout**, cargo does not notice that llama.cpp needs a rebuild. Run `cargo clean --release -p llama-cpp-sys-2` once (without `--release` for debug builds). `cpu-dispatch` builds for x86-64 Linux warn `AMX patch missing or outdated` when this was forgotten.
+- **Going back to a version without `patches/`** in the same target directory stops with `could not find requested file: .../overlay.cmake`, because CMake remembers the script. Run the same `cargo clean` command there. After a `cpu-dispatch` build use `cargo clean` without `-p`, since old versions fail on library links that `-p` leaves behind. If two checkouts share one `CARGO_TARGET_DIR`, the older one builds without an error but keeps the patched kernels, so give each its own directory when you compare speeds.
 - **Without the patch**: `cargo install --git`, builds started outside the repository, CMake older than 3.19 and builds with your own `CMAKE_PROJECT_INCLUDE` get the original file. They still work, except `cpu-dispatch` with Rust 1.100 or newer: there the script also creates a directory that `llama-cpp-sys-2` expects and cargo no longer makes.
 - **New `llama-cpp-sys-2` version**: the build stops with `llama.cpp changed, renew patches/llama.cpp` if the original file is a different one. Then, from the repository root:
 
@@ -524,7 +525,7 @@ Builds from this repository compile llama.cpp with a changed copy of one file, `
   sha256sum "$orig"   # goes into FLARION_MMQ_SHA256 in overlay.cmake
   ```
 
-  Raise `GGML_FLARION_PATCH` in `.cargo/config.toml` as well, also after any other change in `patches/llama.cpp/`: that makes cargo rebuild llama.cpp.
+  After this and any other change in `patches/llama.cpp/`, raise `GGML_FLARION_PATCH` in `.cargo/config.toml`, which makes cargo rebuild llama.cpp. Raise the number in `flarion-amx-patch-N` in `mmq.cpp` with it and run the `diff` command once more: the `AMX patch` warning compares the two, and `cargo test` fails if they differ. Nothing notices when you raise neither.
 
 ### GPU Support
 
